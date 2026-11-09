@@ -27,8 +27,8 @@ import com.lightningkite.services.database.mongodb.MongoDatabase
 import com.lightningkite.services.database.validation.AnnotationValidators
 import com.lightningkite.services.email.EmailService
 import com.lightningkite.services.email.javasmtp.JavaSmtpEmailService
-import com.lightningkite.services.files.PublicFileSystem
-import com.lightningkite.services.files.s3.S3PublicFileSystem
+import com.lightningkite.services.files.ExternalFileSystem
+import com.lightningkite.services.files.s3.S3ExternalFileSystem
 import com.lightningkite.services.notifications.NotificationService
 import com.lightningkite.services.notifications.fcm.FcmNotificationClient
 
@@ -44,7 +44,7 @@ object Server : ServerBuilder() {
     val notifications = setting("notifications", default = NotificationService.Settings("console"))
     val webUrl = setting("webUrl", "http://localhost:8080")
     val cors = setting("cors", CorsSettings())
-    val files = setting("files", PublicFileSystem.Settings())
+    val files = setting("files", ExternalFileSystem.Settings())
 
     init {
         install(CorsInterceptor(cors))
@@ -54,7 +54,7 @@ object Server : ServerBuilder() {
         JsonFileDatabase
         FcmNotificationClient
         JavaSmtpEmailService
-        S3PublicFileSystem
+        S3ExternalFileSystem
         DynamoDbCache
 
         AuthRequirement.isSuperUser = UserAuth.require { it.userRole() >= UserRole.Root }

@@ -3,7 +3,11 @@
 // Only works when general.debug = true in settings.json.
 package com.kf7mxe.prescent
 
+import com.lightningkite.lightningserver.InternalLightningServerApi
 import com.lightningkite.lightningserver.definition.generalSettings
+import com.lightningkite.lightningserver.runtime.Execution
+import com.lightningkite.lightningserver.runtime.Invocation
+import com.lightningkite.lightningserver.runtime.execute
 import com.kf7mxe.prescent.data.MembershipEndpoints
 import com.kf7mxe.prescent.data.OrganizationEndpoints
 import com.kf7mxe.prescent.data.UserEndpoints
@@ -12,6 +16,10 @@ import com.lightningkite.services.database.insertOne
 import kotlinx.coroutines.runBlocking
 import kotlin.uuid.Uuid
 
+// Thrown to stop seeding early; caught by the runBlocking in seed().
+private object SeedAbort : Throwable(null, null, false, false)
+
+@OptIn(InternalLightningServerApi::class)
 fun seed() = engine {
     if (!generalSettings().debug) {
         println("ERROR: Seed command requires general.debug = true in settings.json")
@@ -19,6 +27,8 @@ fun seed() = engine {
     }
 
     runBlocking {
+        try {
+        execute("seed", Invocation.Unrequested(Execution.Direct(Execution.ID.generate()))) {
         println("Seeding database with sample data...")
 
         val usersTable = UserEndpoints.info.table()
@@ -35,7 +45,7 @@ fun seed() = engine {
             )
         ) ?: run {
             println("Admin user already exists, skipping seed.")
-            return@runBlocking
+            throw SeedAbort
         }
         println("  Created admin user: ${admin.email} (${admin._id})")
 
@@ -101,5 +111,9 @@ fun seed() = engine {
         println("=== Seed Complete ===")
         println("Admin token: '$token'")
         println("Use this token to authenticate API requests during development.")
+        }
+        } catch (_: SeedAbort) {
+            // Seeding stops early when the admin user already exists.
+        }
     }
 }

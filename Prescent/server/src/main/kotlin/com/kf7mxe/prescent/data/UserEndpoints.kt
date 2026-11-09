@@ -8,7 +8,7 @@ import com.lightningkite.lightningserver.runtime.now
 import com.lightningkite.lightningserver.sessions.PasswordSecret
 import com.lightningkite.lightningserver.sessions.subjectId
 import com.lightningkite.lightningserver.typed.ModelRestEndpoints
-import com.lightningkite.lightningserver.typed.ModelRestEndpointsAndUpdatesWebsocket.Companion.plus
+import com.lightningkite.lightningserver.typed.ModelRestEndpointsAndUpdatesWebSocket.Companion.plus
 import com.lightningkite.lightningserver.typed.ModelRestUpdatesWebsocket
 import com.lightningkite.lightningserver.typed.auth
 import com.lightningkite.lightningserver.typed.modelInfo
@@ -35,6 +35,7 @@ import kotlin.uuid.Uuid
 object UserEndpoints : ServerBuilder() {
     val info = Server.database.modelInfo(
         auth = UserAuth.require(),
+        tableName = "User",
         permissions = {
             val allowedRoles = UserRole.entries.filter { it <= auth.userRole() }
 
@@ -58,7 +59,7 @@ object UserEndpoints : ServerBuilder() {
 
     val User.Companion.info get() = this@UserEndpoints.info
 
-    val rest = path.path("rest") include ModelRestEndpoints(info) + ModelRestUpdatesWebsocket(info, User_email)
+    val rest = path.path("rest") include ModelRestEndpoints(info) + ModelRestUpdatesWebsocket(info, User.email)
 
 
     private suspend fun Table<User>.init(user: User): User =

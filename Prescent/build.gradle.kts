@@ -26,4 +26,14 @@ allprojects {
         google()
         mavenCentral()
     }
+    // The Lightning Server / KiteUI artifacts pin older service-abstractions prereleases
+    // (e.g. media-shared -> files:102, kiteui -> telemetry-shared:129); align the whole
+    // group to the requested version so no module mixes prereleases (duplicate classes).
+    configurations.all {
+        resolutionStrategy.eachDependency {
+            if (requested.group == "com.lightningkite.services") {
+                useVersion(libs.versions.serviceAbstractions.get())
+            }
+        }
+    }
 }

@@ -73,7 +73,7 @@ fun ViewWriter.app(navigator: PageNavigator, dialog: PageNavigator) {
 
     checkAppVersion()
 
-    return appNav(navigator, dialog) {
+    return appNav(navigator) {
         appName = "Prescent"
         ::navItems {
             listOf(

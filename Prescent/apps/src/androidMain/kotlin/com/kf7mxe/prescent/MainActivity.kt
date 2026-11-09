@@ -3,7 +3,7 @@ package com.kf7mxe.prescent
 import android.os.Bundle
 import android.util.Log
 import com.lightningkite.kiteui.KiteUiActivity
-import com.lightningkite.kiteui.Throwable_report
+import com.lightningkite.kiteui.ThrowableReporter
 import com.lightningkite.kiteui.models.Theme
 import com.lightningkite.kiteui.navigation.PageNavigator
 import com.lightningkite.kiteui.printStackTrace2
@@ -27,6 +27,15 @@ class MainActivity : KiteUiActivity() {
     companion object {
         val main = PageNavigator { AutoRoutes }
         val dialog = PageNavigator { AutoRoutes }
+
+        init {
+            // KiteUI 8.4 replaced the Throwable_report variable with a reporter registry; run once per process.
+            ThrowableReporter.removeDefaultHandler()
+            ThrowableReporter.global.register { ex, ctx ->
+                ex.printStackTrace2()
+//                Sentry.captureException(ex)
+            }
+        }
     }
 
     override val theme: ReactiveContext.() -> Theme
@@ -42,11 +51,6 @@ class MainActivity : KiteUiActivity() {
             Log.d("OpenCV", "OpenCV loaded successfully")
         } else {
             Log.e("OpenCV", "OpenCV initialization failed")
-        }
-
-        Throwable_report = { ex, ctx ->
-            ex.printStackTrace2()
-//            Sentry.captureException(ex)
         }
 
         GlobalNavigator.main = main

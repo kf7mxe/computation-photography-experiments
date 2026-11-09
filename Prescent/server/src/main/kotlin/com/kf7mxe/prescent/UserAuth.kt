@@ -115,7 +115,7 @@ object UserAuth : PrincipalType<User, User.ID>, ServerBuilder() {
             pin = pins,
             email = Server.email,
             emailTemplate = { to, pin ->
-                val name = User.info.table().findOne(condition { it.email eq to.toEmailAddress() })?.name
+                val name = User.info.table().findOne(condition { it.email eq to })?.name
                 Email(
                     subject = "Log In Code",
                     to = listOf(EmailAddressWithName(to)),
@@ -170,6 +170,7 @@ object UserAuth : PrincipalType<User, User.ID>, ServerBuilder() {
     class SessionEndpoints : AuthEndpoints<User, User.ID>(
         principal = UserAuth,
         database = Server.database,
+        cache = Server.cache,
     ) {
         context(server: ServerRuntime)
         override suspend fun requiredProofStrengthFor(subject: User): Int {

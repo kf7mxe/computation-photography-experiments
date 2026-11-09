@@ -3,19 +3,19 @@ agp = "8.12.3"
 desugar_jdk_libsVersion = "2.1.5"
 firebaseMessagingKtx = "24.1.2"
 graalVmNative = "0.11.4"
-jsPlainObjects = "2.3.0"
-kfc = "16.5.0"
-kotlin = "2.3.21"
-kiteui = "8.0.0-prerelease-379"
+jsPlainObjects = "2.4.20"
+kfc = "19.16.0"
+kotlin = "2.4.21"
+kiteui = "8.4.0-prerelease-276-ec117d50b"
 kotlinerCli = "1.0.5"
 kotlinxSerializationCsvDurable = "0.2.21-1"
-ksp = "2.3.6"
-lightningServer = "5.0.3-1"
-lightningServerKiteui = "9.0.0-prerelease-179"
-serviceAbstractions = "1.0.2-1"
+ksp = "2.3.12"
+lightningServer = "5.4.0-prerelease-113-2148e0edd"
+lightningServerKiteui = "9.4.0-prerelease-32-f590d3e"
+serviceAbstractions = "1.4.0-prerelease-143-52a6622d"
 coroutines = "1.10.2"
 shadow = "8.1.1"
-camerax = "1.4.0"
+camerax = "1.4.2"
 opencv = "4.10.0"
 
 [libraries]
@@ -38,6 +38,7 @@ lightningServer-sessions = { module = "com.lightningkite.lightningserver:session
 lightningServer-sessions-email = { module = "com.lightningkite.lightningserver:sessions-email", version = { ref = "lightningServer" } }
 lightningServer-sessions-shared = { module = "com.lightningkite.lightningserver:sessions-shared", version = { ref = "lightningServer" } }
 lightningServer-sessions-sms = { module = "com.lightningkite.lightningserver:sessions-sms", version = { ref = "lightningServer" } }
+lightningServer-sessions-totp = { module = "com.lightningkite.lightningserver:sessions-totp", version = { ref = "lightningServer" } }
 lightningServer-typed = { module = "com.lightningkite.lightningserver:typed", version = { ref = "lightningServer" } }
 lightningServer-typed-shared = { module = "com.lightningkite.lightningserver:typed-shared", version = { ref = "lightningServer" } }
 lightningServer-client = { module = "com.lightningkite.lightningserver:client", version = { ref = "lightningServerKiteui" } }

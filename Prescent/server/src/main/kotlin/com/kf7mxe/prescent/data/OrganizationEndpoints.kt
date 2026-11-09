@@ -15,13 +15,14 @@ object OrganizationEndpoints : ServerBuilder() {
 
     val info = Server.database.modelInfo(
         auth = UserAuth.require(),
+        tableName = "Organization",
         permissions = {
             val isSystemAdmin = auth.userRole() >= UserRole.Admin
             val myMemberships = auth.memberships()
             val myOrgIds = myMemberships.map { it.organization }.toSet()
             val adminOrgIds = myMemberships.filter { it.role >= MemberRole.Admin }.map { it.organization }.toSet()
 
-            val systemAdmin = condition<Organization>(isSystemAdmin)
+            val systemAdmin = Condition(isSystemAdmin)
             val isMember = condition<Organization> { it._id inside myOrgIds }
             val isOrgAdmin = condition<Organization> { it._id inside adminOrgIds }
 
