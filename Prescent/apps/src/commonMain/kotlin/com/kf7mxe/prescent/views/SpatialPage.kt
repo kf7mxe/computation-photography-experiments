@@ -20,10 +20,12 @@ class SpatialPage(val frames: List<String> = listOf()) : Page, FullscreenPage {
     override val title: Reactive<String> get() = Constant("Spatial / 3D")
 
     val isProcessing = Signal(false)
+    val previewProcessing = Signal(false)
     val sideBySidePath = Signal<String?>(null)
     val depthMapPath = Signal<String?>(null)
     val anaglyphPath = Signal<String?>(null)
     val saveSuccess = Signal(false)
+    val error = Signal<String?>(null)
     val rotation = Signal(0)
 
     private var previewJob: Job? = null
@@ -58,7 +60,7 @@ class SpatialPage(val frames: List<String> = listOf()) : Page, FullscreenPage {
                 padded.scrolling.row {
                     frames.forEach { path ->
                         sizedBox(SizeConstraints(width = 10.rem, height = 20.rem)).image {
-                            source = ImageRemote(if (path.startsWith("/")) "file://$path" else path)
+                            source = localImage(path)
                         }
                     }
                 }
@@ -70,7 +72,10 @@ class SpatialPage(val frames: List<String> = listOf()) : Page, FullscreenPage {
                         reactive {
                             val path = sideBySidePath()
                             if (path != null) {
-                                source = ImageRemote(if (path.startsWith("/")) "file://$path" else path)
+                                source = localImage(path)
+                                visible = true
+                            } else {
+                                visible = false
                             }
                         }
                     }
@@ -82,7 +87,10 @@ class SpatialPage(val frames: List<String> = listOf()) : Page, FullscreenPage {
                         reactive {
                             val path = depthMapPath()
                             if (path != null) {
-                                source = ImageRemote(if (path.startsWith("/")) "file://$path" else path)
+                                source = localImage(path)
+                                visible = true
+                            } else {
+                                visible = false
                             }
                         }
                     }
@@ -94,7 +102,10 @@ class SpatialPage(val frames: List<String> = listOf()) : Page, FullscreenPage {
                         reactive {
                             val path = anaglyphPath()
                             if (path != null) {
-                                source = ImageRemote(if (path.startsWith("/")) "file://$path" else path)
+                                source = localImage(path)
+                                visible = true
+                            } else {
+                                visible = false
                             }
                         }
                     }
@@ -103,6 +114,11 @@ class SpatialPage(val frames: List<String> = listOf()) : Page, FullscreenPage {
                 // ── Save Success ──────────────────────────────────────────
                 shownWhen { saveSuccess() }.frame {
                     centered.card.padded.text("\u2713 Saved to gallery!")
+                }
+
+                // ── Error ────────────────────────────────────────────────
+                shownWhen { error() != null }.frame {
+                    centered.card.padded.text { ::content { error() ?: "" } }
                 }
 
                 // ── Process Button ────────────────────────────────────────
@@ -116,9 +132,11 @@ class SpatialPage(val frames: List<String> = listOf()) : Page, FullscreenPage {
             // Auto-preview whenever rotation changes
             reactive {
                 rotation()
+                // A settings change invalidates the saved full-size result banner.
+                saveSuccess.value = false
                 previewJob?.cancel()
                 previewJob = launch {
-                    delay(600)
+                    delay(PREVIEW_DEBOUNCE_MS)
                     processInternal(fullSize = false)
                 }
             }
@@ -126,9 +144,15 @@ class SpatialPage(val frames: List<String> = listOf()) : Page, FullscreenPage {
     }
 
     private suspend fun processInternal(fullSize: Boolean) {
-        if (isProcessing.value) return
-        isProcessing.value = true
-        if (fullSize) saveSuccess.value = false
+        val active = if (fullSize) isProcessing else previewProcessing
+        if (active.value) return
+        active.value = true
+        error.value = null
+        if (fullSize) {
+            saveSuccess.value = false
+            // A full-size run takes precedence over an in-flight preview.
+            previewJob?.cancel()
+        }
 
         try {
             val result = processSpatial(
@@ -141,11 +165,16 @@ class SpatialPage(val frames: List<String> = listOf()) : Page, FullscreenPage {
                 depthMapPath.value = result.depthMapPath
                 anaglyphPath.value = result.anaglyphPath
                 if (fullSize) saveSuccess.value = true
+            } else if (fullSize) {
+                error.value = "Processing failed — no result produced"
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             e.printStackTrace()
+            error.value = e.message ?: "Processing failed"
         } finally {
-            isProcessing.value = false
+            active.value = false
         }
     }
 }

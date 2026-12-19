@@ -15,6 +15,7 @@ plugins {
     alias(libs.plugins.androidApp)
     alias(libs.plugins.kotlinMultiplatform)
     alias(libs.plugins.serialization)
+    // plugins {} can't read the script-level onMac val (evaluated before the script body).
     if (System.getProperty("os.name").contains("Mac", ignoreCase = true)) {
         alias(libs.plugins.kotlinCocoapods)
     }
@@ -27,6 +28,7 @@ group = "com.kf7mxe.prescent"
 version = "1.0-SNAPSHOT"
 
 repositories {
+    // Required by kiteui's transitive com.github.chrisbanes:PhotoView (JitPack artifact).
     maven("https://jitpack.io")
 }
 
@@ -64,7 +66,6 @@ kotlin {
         }
         val androidMain by getting {
             dependencies {
-                api(libs.firebase.messaging.ktx)
                 api(libs.camerax.core)
                 api(libs.camerax.camera2)
                 api(libs.camerax.lifecycle)
@@ -81,7 +82,6 @@ kotlin {
         }
         val jsMain by getting {
             dependencies {
-                implementation(npm("firebase", "10.7.1"))
             }
         }
 
@@ -127,7 +127,7 @@ kotlin {
 
 android {
     namespace = "com.kf7mxe.prescent"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.kf7mxe.prescent"
@@ -220,13 +220,18 @@ tasks.matching { it.name == "jsViteDev" || it.name == "jsBrowserDevelopmentRun" 
     dependsOn("setupSourceMapSymlink")
 }
 
+// kfc registers the production bundler task as jsBrowserProductionVite; keep the
+// viteBuild name used by CI, the deployWeb tasks, and the docs working.
+tasks.register("viteBuild") {
+    dependsOn("jsBrowserProductionVite")
+}
+
 fun env(name: String, profile: String) {
     tasks.register("deployWeb${name}Init", Exec::class.java) {
         group = "deploy"
         this.dependsOn("viteBuild")
         this.environment("AWS_PROFILE", profile)
-        val props = Properties()
-        props.entries.forEach { environment(it.key.toString().trim('"', ' '), it.value.toString().trim('"', ' ')) }
+        localProperties?.entries?.forEach { environment(it.key.toString().trim('"', ' '), it.value.toString().trim('"', ' ')) }
         this.executable = "terraform"
         this.args("init")
         this.workingDir = file("terraform/$name")
@@ -235,8 +240,7 @@ fun env(name: String, profile: String) {
         group = "deploy"
         this.dependsOn("deployWeb${name}Init")
         this.environment("AWS_PROFILE", profile)
-        val props = Properties()
-        props.entries.forEach { environment(it.key.toString().trim('"', ' '), it.value.toString().trim('"', ' ')) }
+        localProperties?.entries?.forEach { environment(it.key.toString().trim('"', ' '), it.value.toString().trim('"', ' ')) }
         this.executable = "terraform"
         this.args("apply", "-auto-approve")
         this.workingDir = file("terraform/$name")
@@ -244,6 +248,7 @@ fun env(name: String, profile: String) {
 }
 
 env("default", "default")
+env("lk", "lk")
 
 // by Claude — Fastlane deploy tasks
 //

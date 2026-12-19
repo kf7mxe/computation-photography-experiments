@@ -22,22 +22,28 @@ object MembershipEndpoints : ServerBuilder() {
             val myOrgIds = myMemberships.map { it.organization }.toSet()
             val adminOrgIds = myMemberships.filter { it.role >= MemberRole.Admin }.map { it.organization }.toSet()
 
+            val ownerOrgIds = myMemberships.filter { it.role >= MemberRole.Owner }.map { it.organization }.toSet()
+
             val systemAdmin = Condition(isSystemAdmin)
             val inMyOrg = condition<Membership> { it.organization inside myOrgIds }
-            val inAdminOrg = condition<Membership> { it.organization inside adminOrgIds }
+            val inOwnerOrg = condition<Membership> { it.organization inside ownerOrgIds }
+            // Claude: org admins manage everyone below Owner; only owners (or system admins) touch Owner memberships.
+            val canManage = systemAdmin or inOwnerOrg or condition<Membership> {
+                (it.organization inside adminOrgIds) and (it.role inside setOf(MemberRole.NoOne, MemberRole.Member, MemberRole.Admin))
+            }
 
             ModelPermissions(
-                create = systemAdmin or inAdminOrg,
+                create = canManage,
                 read = systemAdmin or inMyOrg,
-                update = systemAdmin or inAdminOrg,
+                update = canManage,
                 updateRestrictions = updateRestrictions {
                     it.organization.cannotBeModified()
                     it.user.cannotBeModified()
                     it.createdAt.cannotBeModified()
-                    it.role.requires(systemAdmin or inAdminOrg)
-                    it.deactivatedAt.requires(systemAdmin or inAdminOrg)
+                    it.role.requires(systemAdmin or inOwnerOrg)
+                    it.deactivatedAt.requires(canManage)
                 },
-                delete = systemAdmin or inAdminOrg,
+                delete = canManage,
             )
         }
     )

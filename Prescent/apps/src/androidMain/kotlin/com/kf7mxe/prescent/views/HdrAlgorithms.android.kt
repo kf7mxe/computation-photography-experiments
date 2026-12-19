@@ -31,8 +31,7 @@ private const val TAG = "HdrAlgorithms"
 // a noise-adaptive threshold.
 
 data class HotPixelDetector(
-    val thresholdMultiplier: Double = 3.0,
-    val maxHotPixels: Int = 50000
+    val thresholdMultiplier: Double = 3.0
 )
 
 fun detectAndFixHotPixels(
@@ -60,7 +59,12 @@ private fun fixChannelHotPixels(channel: Mat, detector: HotPixelDetector): Mat {
     val diff = Mat()
     Core.absdiff(channel, median, diff)
     val noiseSigma = estimateNoiseSigma(channel)
-    val threshold = (noiseSigma * detector.thresholdMultiplier).toDouble()
+    // Claude: an unusable noise model gives sigma 0, which would replace every pixel with its median
+    if (noiseSigma < 1e-4) {
+        median.release(); diff.release()
+        return channel.clone()
+    }
+    val threshold = noiseSigma * detector.thresholdMultiplier
     val mask = Mat()
     Core.compare(diff, Scalar(threshold), mask, Core.CMP_GT)
     val result = Mat()
@@ -95,7 +99,9 @@ fun multiScaleGuidedFusion(
 
     val luminances = mats.map { mat ->
         val f = Mat(); mat.convertTo(f, CvType.CV_32F, 1.0 / 255.0)
-        val l = Mat(); Imgproc.cvtColor(f, l, Imgproc.COLOR_RGB2GRAY); l
+        val l = Mat(); Imgproc.cvtColor(f, l, Imgproc.COLOR_RGB2GRAY)
+        f.release()
+        l
     }
     val colors = mats.map { mat ->
         val f = Mat(); mat.convertTo(f, CvType.CV_32F, 1.0 / 255.0); f
@@ -105,19 +111,19 @@ fun multiScaleGuidedFusion(
     fun buildGuidedPyramid(img: Mat): GuidedPyramid {
         val base = mutableListOf<Mat>()
         val detail = mutableListOf<Mat>()
-        var current = img.clone()
-        base.add(current.clone())
+        // Claude: base owns each level directly (mirrors buildLaplacianPyramid) so nothing is orphaned
+        base.add(img.clone())
         for (i in 1..cfg.levels) {
             val down = Mat()
-            Imgproc.pyrDown(current, down)
-            current = down
-            base.add(current.clone())
+            Imgproc.pyrDown(base[i - 1], down)
+            base.add(down)
         }
         for (i in 0 until cfg.levels) {
             val up = Mat()
             Imgproc.pyrUp(base[i + 1], up, base[i].size())
             val bilateralBase = Mat()
-            Imgproc.bilateralFilter(base[i], bilateralBase, cfg.bilateralRadius, cfg.sigmaColor, cfg.sigmaSpace)
+            // Claude: pyramid levels are float [0,1] but sigmaColor is expressed on the 0..255 scale
+            Imgproc.bilateralFilter(base[i], bilateralBase, cfg.bilateralRadius, cfg.sigmaColor / 255.0, cfg.sigmaSpace)
             val d = Mat()
             Core.subtract(bilateralBase, up, d)
             detail.add(d)
@@ -204,7 +210,7 @@ fun exposureStackJointDenoise(
     // Approximation: run bilateral on underexposed with large sigmaColor,
     // then recompose using well-exposed edge map.
     val denoisedUnder = Mat()
-    Imgproc.bilateralFilter(underLum, denoisedUnder, cfg.bilateralRadius, cfg.sigmaColor * 2, cfg.sigmaSpace)
+    Imgproc.bilateralFilter(underLum, denoisedUnder, cfg.bilateralRadius, cfg.sigmaColor * 2 / 255.0, cfg.sigmaSpace)
 
     // Compute well-exposed edge mask (where well-exposed has texture)
     val wellEdges = Mat()
@@ -298,29 +304,21 @@ fun darkChannelPriorDehaze(
     Imgproc.erode(dark, dark, kernel)
 
     // 2. Estimate atmospheric light: top 0.1% brightest dark channel pixels
-    val flatDark = Mat()
-    dark.reshape(1, 1).convertTo(flatDark, CvType.CV_32F)
-    val flatDarkArr = FloatArray(flatDark.cols())
-    flatDark.get(0, 0, flatDarkArr)
-    val sortedDark = flatDarkArr.sortedDescending()
-    val thresholdIdx = (sortedDark.size * 0.001).toInt().coerceAtLeast(1)
-    val airlightThreshold = sortedDark[thresholdIdx]
+    // Claude: percentile() works on a 256 px copy, avoiding a boxed sort of every pixel
+    val airlightThreshold = percentile(dark, 0.999).toFloat()
+    // Claude: mean of the threshold-selected pixels — same result as the old per-pixel JNI loop, one call
+    val airlightMask = Mat()
+    Core.compare(dark, Scalar(airlightThreshold.toDouble()), airlightMask, Core.CMP_GE)
     var airlight = doubleArrayOf(0.0, 0.0, 0.0)
-    var count = 0
-    for (y in 0 until floatMat.rows()) {
-        for (x in 0 until floatMat.cols()) {
-            if (dark.get(y, x)[0] >= airlightThreshold) {
-                airlight[0] += channels[0].get(y, x)[0]
-                airlight[1] += channels[1].get(y, x)[0]
-                airlight[2] += channels[2].get(y, x)[0]
-                count++
-            }
-        }
+    if (Core.countNonZero(airlightMask) > 0) {
+        for (c in 0..2) airlight[c] = Core.mean(channels[c], airlightMask).`val`[0]
+    } else {
+        // Claude: no pixel above the threshold — use the image mean so the divide below stays finite
+        for (c in 0..2) airlight[c] = Core.mean(channels[c]).`val`[0]
     }
-    if (count > 0) {
-        airlight[0] /= count; airlight[1] /= count; airlight[2] /= count
-    }
-    flatDark.release()
+    airlightMask.release()
+    // Claude: a fully black image would still give zeros — keep the divisor non-zero
+    for (c in 0..2) if (airlight[c] <= 0.0) airlight[c] = 1e-6
 
     // 3. Transmission map
     val normalized = Mat()
@@ -340,8 +338,7 @@ fun darkChannelPriorDehaze(
 
     // 4. Refine transmission with bilateral filter (guided filter proxy)
     val transRefined = Mat()
-    val gray = Mat(); Imgproc.cvtColor(floatMat, gray, Imgproc.COLOR_RGB2GRAY)
-    Imgproc.bilateralFilter(trans, transRefined, cfg.refineRadius, cfg.refineSigma, cfg.refineSigma / 2)
+    Imgproc.bilateralFilter(trans, transRefined, cfg.refineRadius, cfg.refineSigma / 255.0, cfg.refineSigma / 2)
 
     // 5. Recover dehazed image
     val result = Mat()
@@ -364,7 +361,7 @@ fun darkChannelPriorDehaze(
     floatMat.release(); dark.release(); kernel.release()
     channels.forEach { it.release() }; normChannels.forEach { it.release() }
     normalized.release(); trans.release(); transRefined.release()
-    gray.release(); result.release(); outChannels.forEach { it.release() }
+    result.release(); outChannels.forEach { it.release() }
     return out
 }
 
@@ -413,7 +410,8 @@ fun multiFrameSuperResolution(
             val data = FloatArray(6)
             warpMat.get(0, 0, data)
             shifts.add(data[2].toDouble() to data[5].toDouble())
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "ECC failed for frame $i, assuming zero shift", e)
             shifts.add(0.0 to 0.0)
         }
         gray.release(); warpMat.release()
@@ -441,7 +439,7 @@ fun multiFrameSuperResolution(
                 put(0, 0, 1.0, 0.0, sx)
                 put(1, 0, 0.0, 1.0, sy)
             }
-            Imgproc.warpAffine(upCh, shifted, translation, Size(outW.toDouble(), outH.toDouble()), Imgproc.INTER_LINEAR, Core.BORDER_REFLECT)
+            Imgproc.warpAffine(upCh, shifted, translation, Size(outW.toDouble(), outH.toDouble()), Imgproc.INTER_LINEAR + Imgproc.WARP_INVERSE_MAP, Core.BORDER_REFLECT)
             val weight = Mat(outH, outW, CvType.CV_32F, Scalar(1.0))
             val weightedCh = Mat()
             Core.multiply(shifted, weight, weightedCh)
@@ -537,7 +535,8 @@ fun retinexToneMap(
 
         // Compress illumination
         val compressedIllum = Mat()
-        Core.multiply(illumination, Scalar(cfg.compression), compressedIllum)
+        // Claude: a power curve compresses large-scale lighting; a plain scale cancels against the reflectance division
+        Core.pow(illumination, cfg.compression, compressedIllum)
 
         // Recombine
         val reconstructed = Mat()
@@ -709,92 +708,180 @@ fun applyArtisticEffect(
     }
 }
 
-private fun ortonEffect(bgr: Mat, config: ArtisticConfig): Mat {
+/** Pixel radii from the UI are defined at 1024 px; scale them so previews and full-size results look alike. */
+private fun Mat.sizeScale(): Double = max(rows(), cols()) / 1024.0
+
+private fun oddKernel(sigma: Double): Double = ((sigma * 6).toInt() or 1).coerceAtLeast(3).toDouble()
+
+private fun smoothstep(edge0: Double, edge1: Double, x: Double): Double {
+    val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0.0, 1.0)
+    return t * t * (3 - 2 * t)
+}
+
+/** Returns `base * (1 - mask) + overlay * mask` for float images; [mask] is single channel. */
+private fun blendByMask(base: Mat, overlay: Mat, mask: Mat): Mat {
+    val mask3 = Mat(); Core.merge(listOf(mask, mask, mask), mask3)
+    val inverse = Mat(); Core.multiply(mask3, Scalar.all(-1.0), inverse); Core.add(inverse, Scalar.all(1.0), inverse)
+    val a = Mat(); Core.multiply(base, inverse, a)
+    val b = Mat(); Core.multiply(overlay, mask3, b)
+    Core.add(a, b, a)
+    mask3.release(); inverse.release(); b.release()
+    return a
+}
+
+/** Dreamy glow: a screen-brightened, blurred copy blended over the original. */
+private fun ortonEffect(rgb: Mat, config: ArtisticConfig): Mat {
     Log.d(TAG, "Orton effect")
 
-    val floatMat = Mat(); bgr.convertTo(floatMat, CvType.CV_32F, 1.0 / 255.0)
+    val floatMat = Mat(); rgb.convertTo(floatMat, CvType.CV_32F, 1.0 / 255.0)
 
-    // Blurred copy (overexposed look)
-    val blurred = Mat()
-    Imgproc.GaussianBlur(floatMat, blurred, Size(config.ortonBlurRadius.toDouble(), config.ortonBlurRadius.toDouble()), 0.0)
+    // Screen with itself: 1 - (1 - x)^2
+    val bright = Mat()
+    Core.multiply(floatMat, Scalar.all(-1.0), bright); Core.add(bright, Scalar.all(1.0), bright)
+    Core.multiply(bright, bright, bright)
+    Core.multiply(bright, Scalar.all(-1.0), bright); Core.add(bright, Scalar.all(1.0), bright)
 
-    // Lighten blurred (simulate overexposure)
-    Core.add(blurred, Scalar(0.1, 0.1, 0.1), blurred)
+    val sigma = config.ortonBlurRadius * 0.5 * floatMat.sizeScale()
+    val k = oddKernel(sigma)
+    Imgproc.GaussianBlur(bright, bright, Size(k, k), sigma)
 
-    // Blend: sharp + blurred overexposed
     val result = Mat()
-    Core.addWeighted(floatMat, 1.0 - config.ortonOpacity, blurred, config.ortonOpacity, 0.0, result)
-    Core.max(result, Scalar(0.0), result); Core.min(result, Scalar(1.0), result)
+    Core.addWeighted(floatMat, 1.0 - config.ortonOpacity, bright, config.ortonOpacity, 0.0, result)
 
     val out = Mat()
     result.convertTo(out, CvType.CV_8UC3, 255.0)
 
-    floatMat.release(); blurred.release(); result.release()
+    floatMat.release(); bright.release(); result.release()
     return out
 }
 
-private fun miniatureEffect(bgr: Mat, config: ArtisticConfig): Mat {
+/** Tilt-shift look: everything outside a horizontal focus band is blurred, with a smooth transition. */
+private fun miniatureEffect(rgb: Mat, config: ArtisticConfig): Mat {
     Log.d(TAG, "Miniature/tilt-shift effect")
 
-    val floatMat = Mat(); bgr.convertTo(floatMat, CvType.CV_32F, 1.0 / 255.0)
-    val h = floatMat.rows().toDouble()
+    val floatMat = Mat(); rgb.convertTo(floatMat, CvType.CV_32F, 1.0 / 255.0)
+    val h = floatMat.rows(); val w = floatMat.cols()
+
+    val sigma = config.bokehRadius * 0.4 * floatMat.sizeScale()
+    val k = oddKernel(sigma)
+    val blurred = Mat()
+    Imgproc.GaussianBlur(floatMat, blurred, Size(k, k), sigma)
+
+    // Per-row blend weight: 0 inside the sharp band, rising smoothly to 1 outside it
     val focusCenter = config.miniatureFocusY * h
     val blurHeight = config.miniatureBlurHeight * h
-
-    // Graduated blur: strong blur at top and bottom, sharp at focus center
-    val maxBlur = config.bokehRadius
-    val result = Mat();
-    floatMat.copyTo(result)
-    val channels = mutableListOf<Mat>()
-    Core.split(result, channels)
-
-    for (y in 0 until floatMat.rows()) {
-        val distFromFocus = abs(y - focusCenter)
-        var blurAmount: Int
-        if (distFromFocus <= blurHeight * 0.3) {
-            blurAmount = 1 // sharp zone
-        } else {
-            val t = ((distFromFocus - blurHeight * 0.3) / (blurHeight * 0.7)).coerceIn(0.0, 1.0)
-            blurAmount = (t * t * maxBlur).roundToInt().coerceAtLeast(1) or 1
-        }
-        // Apply row-wise blur approximation: horizontal average
-        if (blurAmount > 1) {
-            val kernel = Mat(1, blurAmount, CvType.CV_32F, Scalar(1.0 / blurAmount))
-            val rowCh = mutableListOf<Mat>()
-            for (c in channels) {
-                val row = Mat(c, org.opencv.core.Rect(0, y, c.cols(), 1))
-                val blurredRow = Mat()
-                Imgproc.filter2D(row, blurredRow, -1, kernel)
-                blurredRow.copyTo(row)
-                row.release(); blurredRow.release()
-            }
-            kernel.release()
-        }
+    val column = FloatArray(h) { y ->
+        smoothstep(blurHeight * 0.3, blurHeight, abs(y - focusCenter)).toFloat()
     }
-    Core.merge(channels, result)
+    val columnMat = Mat(h, 1, CvType.CV_32F); columnMat.put(0, 0, column)
+    val mask = Mat(); Core.repeat(columnMat, 1, w, mask)
+
+    val result = blendByMask(floatMat, blurred, mask)
+    // Miniatures read better with a little extra saturation/contrast
+    result.convertTo(result, -1, 1.1, -0.03)
+
     val out = Mat()
     result.convertTo(out, CvType.CV_8UC3, 255.0)
 
-    floatMat.release(); result.release(); channels.forEach { it.release() }
+    floatMat.release(); blurred.release(); columnMat.release(); mask.release(); result.release()
     return out
 }
 
-private fun bokehEffect(bgr: Mat, config: ArtisticConfig): Mat {
+/** Portrait-style background blur: a disc-shaped (not Gaussian) blur outside a centred elliptical focus area. */
+private fun bokehEffect(rgb: Mat, config: ArtisticConfig): Mat {
     Log.d(TAG, "Bokeh blur effect")
 
-    val floatMat = Mat(); bgr.convertTo(floatMat, CvType.CV_32F, 1.0 / 255.0)
+    val floatMat = Mat(); rgb.convertTo(floatMat, CvType.CV_32F, 1.0 / 255.0)
+    val h = floatMat.rows(); val w = floatMat.cols()
 
-    // Strong Gaussian blur for out-of-focus look
-    val result = Mat()
-    val kSize = (config.bokehRadius or 1).coerceIn(3, 101)
-    Imgproc.GaussianBlur(floatMat, result, Size(kSize.toDouble(), kSize.toDouble()), 0.0)
+    val radius = (config.bokehRadius * 0.5 * floatMat.sizeScale()).coerceIn(1.0, 50.0)
+    val diameter = (radius * 2).toInt() or 1
+    val disc = Mat(); Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(diameter.toDouble(), diameter.toDouble())).convertTo(disc, CvType.CV_32F)
+    Core.multiply(disc, Scalar.all(1.0 / Core.sumElems(disc).`val`[0]), disc)
+    val blurred = Mat()
+    Imgproc.filter2D(floatMat, blurred, -1, disc, Point(-1.0, -1.0), 0.0, Core.BORDER_REFLECT)
 
-    // Simulate hexagonal bokeh: circular kernel approximation
+    // Focus area: sharp inside an ellipse covering the middle of the frame, fully blurred beyond 1.3× its edge
+    val mask = Mat(h, w, CvType.CV_32F)
+    val rowData = FloatArray(w)
+    for (y in 0 until h) {
+        val dy = (y - h / 2.0) / (0.35 * h)
+        for (x in 0 until w) {
+            val dx = (x - w / 2.0) / (0.35 * w)
+            rowData[x] = smoothstep(0.8, 1.3, sqrt(dx * dx + dy * dy)).toFloat()
+        }
+        mask.put(y, 0, rowData)
+    }
+
+    val result = blendByMask(floatMat, blurred, mask)
     val out = Mat()
     result.convertTo(out, CvType.CV_8UC3, 255.0)
 
-    floatMat.release(); result.release()
+    floatMat.release(); disc.release(); blurred.release(); mask.release(); result.release()
     return out
+}
+
+/** Returns [rgb] enlarged by [scale] with Lanczos resampling and a light unsharp mask. */
+fun upscaleImage(rgb: Mat, scale: Int): Mat {
+    val out = Mat()
+    Imgproc.resize(rgb, out, Size(), scale.toDouble(), scale.toDouble(), Imgproc.INTER_LANCZOS4)
+    val blurred = Mat()
+    Imgproc.GaussianBlur(out, blurred, Size(0.0, 0.0), 1.0)
+    Core.addWeighted(out, 1.3, blurred, -0.3, 0.0, out)
+    blurred.release()
+    return out
+}
+
+/**
+ * Returns copies of [mats] in which pixels that moved relative to the middle (reference) frame are replaced
+ * by the reference scene re-exposed to match each frame, so merging cannot produce ghosts.
+ *
+ * Higher [strength] flags smaller differences as motion. Clipped pixels are ignored because they differ
+ * through saturation, not motion.
+ */
+fun deghostFrames(mats: List<Mat>, strength: Float): List<Mat> {
+    val refIdx = mats.size / 2
+    fun grayFloat(mat: Mat): Mat {
+        val gray = Mat(); Imgproc.cvtColor(mat, gray, Imgproc.COLOR_RGB2GRAY)
+        gray.convertTo(gray, CvType.CV_32F, 1.0 / 255.0)
+        return gray
+    }
+    val refGray = grayFloat(mats[refIdx])
+    val refMedian = percentile(refGray, 0.5).coerceAtLeast(1e-3)
+    val refFloat = Mat(); mats[refIdx].convertTo(refFloat, CvType.CV_32FC3, 1.0 / 255.0)
+    val threshold = (0.25 - 0.2 * strength).coerceAtLeast(0.04)
+
+    val result = mats.mapIndexed { i, mat ->
+        if (i == refIdx) return@mapIndexed mat.clone()
+
+        val gray = grayFloat(mat)
+        val gain = refMedian / percentile(gray, 0.5).coerceAtLeast(1e-3)
+        Core.multiply(gray, Scalar.all(gain), gray)
+
+        val diff = Mat(); Core.absdiff(gray, refGray, diff)
+        val moved = Mat(); Core.compare(diff, Scalar.all(threshold), moved, Core.CMP_GT)
+        val refOk = Mat(); Core.inRange(refGray, Scalar.all(0.04), Scalar.all(0.96), refOk)
+        val thisOk = Mat(); Core.inRange(gray, Scalar.all(0.04), Scalar.all(0.96), thisOk)
+        Core.bitwise_and(moved, refOk, moved); Core.bitwise_and(moved, thisOk, moved)
+
+        val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(9.0, 9.0))
+        Imgproc.dilate(moved, moved, kernel)
+        val soft = Mat(); moved.convertTo(soft, CvType.CV_32F, 1.0 / 255.0)
+        Imgproc.GaussianBlur(soft, soft, Size(15.0, 15.0), 0.0)
+
+        // The reference, darkened/brightened to look like this exposure
+        val frameFloat = Mat(); mat.convertTo(frameFloat, CvType.CV_32FC3, 1.0 / 255.0)
+        val synthetic = Mat(); Core.multiply(refFloat, Scalar.all(1.0 / gain), synthetic)
+        Core.min(synthetic, Scalar.all(1.0), synthetic)
+        val blended = blendByMask(frameFloat, synthetic, soft)
+        val out = Mat(); blended.convertTo(out, CvType.CV_8UC3, 255.0)
+
+        gray.release(); diff.release(); moved.release(); refOk.release(); thisOk.release()
+        kernel.release(); soft.release(); frameFloat.release(); synthetic.release(); blended.release()
+        out
+    }
+    refGray.release(); refFloat.release()
+    return result
 }
 
 
@@ -817,7 +904,10 @@ fun estimateNoiseModel(image: Mat): NoiseModel {
     }
 
     val h = gray.rows(); val w = gray.cols()
-    if (h < 10 || w < 10) return NoiseModel()
+    if (h < 10 || w < 10) {
+        gray.release()
+        return NoiseModel()
+    }
 
     val numBins = 64
     val brightnessBins = IntArray(numBins) { 0 }
@@ -963,9 +1053,13 @@ fun laplacianPyramidFusion(
             Core.subtract(onesLevel, ghostWeight, contribution)
             Core.multiply(contribution, Scalar(blendFactor), contribution)
 
+            // Claude: merged = merged*(1-w) + lap*w with per-pixel w, so ghost pixels keep the running result unchanged
+            val keep = Mat()
+            Core.subtract(onesLevel, contribution, keep)
             Core.multiply(currentLap, contribution, currentLap)
-            Core.multiply(merged, Scalar(1.0 - blendFactor), merged)
+            Core.multiply(merged, keep, merged)
             Core.add(merged, currentLap, merged)
+            keep.release()
 
             diff.release(); ghostWeight.release(); contribution.release()
             currentLap.release()
@@ -1094,7 +1188,7 @@ fun correctChromaticAberration(
     mapX.put(0, 0, xData); mapY.put(0, 0, yData)
 
     val bCorrected = Mat()
-    Imgproc.remap(b, bCorrected, mapX, mapY, Imgproc.INTER_LINEAR)
+    Imgproc.remap(b, bCorrected, mapX, mapY, Imgproc.INTER_LINEAR, Core.BORDER_REPLICATE)
 
     idx = 0
     for (y in 0 until h) {
@@ -1111,7 +1205,7 @@ fun correctChromaticAberration(
     mapX.put(0, 0, xData); mapY.put(0, 0, yData)
 
     val rCorrected = Mat()
-    Imgproc.remap(r, rCorrected, mapX, mapY, Imgproc.INTER_LINEAR)
+    Imgproc.remap(r, rCorrected, mapX, mapY, Imgproc.INTER_LINEAR, Core.BORDER_REPLICATE)
 
     Core.merge(listOf(bCorrected, g, rCorrected), result)
 
@@ -1139,7 +1233,7 @@ fun bilateralDenoise(
     Imgproc.cvtColor(floatMat, lum, Imgproc.COLOR_RGB2GRAY)
 
     val denoised = Mat()
-    Imgproc.bilateralFilter(lum, denoised, filterRadius, sigmaColor, sigmaSpace)
+    Imgproc.bilateralFilter(lum, denoised, filterRadius, sigmaColor / 255.0, sigmaSpace)
 
     val ratio = Mat()
     Core.divide(denoised, lum, ratio)
@@ -1237,7 +1331,7 @@ fun smartNoiseReduction(
     val sigmaSpace = (noiseLevel * 100.0 * strength).coerceIn(3.0, 40.0)
 
     val denoised = Mat()
-    Imgproc.bilateralFilter(floatMat, denoised, 5, sigmaColor, sigmaSpace)
+    Imgproc.bilateralFilter(floatMat, denoised, 5, sigmaColor / 255.0, sigmaSpace)
 
     val lum = Mat()
     val denoisedLum = Mat()
@@ -1282,6 +1376,13 @@ fun correctLensDistortion(
     val mapX = Mat(h, w, CvType.CV_32F)
     val mapY = Mat(h, w, CvType.CV_32F)
 
+    // Claude: zoom in just enough that no output pixel samples outside the source,
+    // otherwise the border shows up as curved seams along the edges.
+    val zoom = (0..20).maxOf { i ->
+        val r2 = (i / 20.0) * (i / 20.0)
+        1.0 / (1.0 + config.k1 * r2 + config.k2 * r2 * r2)
+    }.coerceAtLeast(1.0)
+
     val xData = FloatArray(w * h)
     val yData = FloatArray(w * h)
     var idx = 0
@@ -1290,8 +1391,8 @@ fun correctLensDistortion(
             val dx = (x - cx) / maxR; val dy = (y - cy) / maxR
             val r2 = dx * dx + dy * dy
             val radial = 1.0 + config.k1 * r2 + config.k2 * r2 * r2
-            val srcX = cx + dx * maxR / radial
-            val srcY = cy + dy * maxR / radial
+            val srcX = cx + dx * maxR / (radial * zoom)
+            val srcY = cy + dy * maxR / (radial * zoom)
             xData[idx] = srcX.toFloat()
             yData[idx] = srcY.toFloat()
             idx++
@@ -1332,7 +1433,9 @@ fun selectSharpestFrames(
         val mean = MatOfDouble()
         val stddev = MatOfDouble()
         Core.meanStdDev(lap, mean, stddev)
-        val sharpness = stddev.toArray().firstOrNull() ?: 0.0
+        // Claude: Laplacian energy scales with brightness, so divide it out or dark/bright brackets always lose
+        val brightness = Core.mean(gray).`val`[0].coerceAtLeast(1.0)
+        val sharpness = (stddev.toArray().firstOrNull() ?: 0.0) / brightness
         gray.release(); lap.release(); mean.release(); stddev.release()
         scored.add(ScoredFrame(idx, sharpness))
     }
@@ -1396,4 +1499,36 @@ fun waveletDenoise(
     pyramid.gauss.forEach { it.release() }; pyramid.laplace.forEach { it.release() }
 
     return result
+}
+
+// ── Shared tone-mapping helpers ───────────────────────────────────────────
+
+/** Returns the [p] quantile (0..1) of a single-channel float [mat], estimated on a copy shrunk to at most 256 px. */
+internal fun percentile(mat: Mat, p: Double): Double {
+    val scale = 256.0 / max(mat.rows(), mat.cols())
+    val small = Mat()
+    if (scale < 1.0) Imgproc.resize(mat, small, Size(), scale, scale, Imgproc.INTER_AREA) else mat.copyTo(small)
+    val values = FloatArray(small.rows() * small.cols())
+    small.get(0, 0, values)
+    small.release()
+    values.sort()
+    return values[((values.size - 1) * p).toInt()].toDouble()
+}
+
+/**
+ * Writes `(C / lum)^saturation * newLum` per channel of [rgb] into [output], clamped to 0..1.
+ * [saturation] 1 keeps colours as they were, lower values desaturate.
+ */
+internal fun recolor(rgb: Mat, lum: Mat, newLum: Mat, saturation: Double, output: Mat) {
+    val channels = mutableListOf<Mat>()
+    Core.split(rgb, channels)
+    for (ch in channels) {
+        Core.divide(ch, lum, ch)
+        Core.max(ch, Scalar(0.0), ch)
+        Core.pow(ch, saturation, ch)
+        Core.multiply(ch, newLum, ch)
+        Core.min(ch, Scalar(1.0), ch)
+    }
+    Core.merge(channels, output)
+    channels.forEach { it.release() }
 }

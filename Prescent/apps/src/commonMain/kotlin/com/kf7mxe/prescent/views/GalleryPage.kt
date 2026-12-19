@@ -16,8 +16,6 @@ import com.lightningkite.reactive.core.Reactive
 import com.lightningkite.reactive.core.Signal
 import com.lightningkite.reactive.context.reactive
 import com.lightningkite.reactive.extensions.equalTo
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 
 @Routable("/gallery")
@@ -27,6 +25,7 @@ class GalleryPage : Page, FullscreenPage {
     data class BracketSet(val folderName: String, val paths: List<String>, val timestamp: Long)
 
     val bracketSets: Signal<List<BracketSet>> = Signal(emptyList())
+    val spheres: Signal<List<String>> = Signal(emptyList())
 
     private val favoriteFoldersStore = PersistentProperty("galleryFavorites", "[]")
     val favoriteFolders: Signal<Set<String>> = Signal(emptySet())
@@ -59,6 +58,47 @@ class GalleryPage : Page, FullscreenPage {
                     "favorites" -> all.filter { it.folderName in favs }
                     "recent" -> all.filter { it.timestamp > 0 && nowMs - it.timestamp < oneWeekMs }
                     else -> all
+                }
+            }
+
+            // ── Photo Spheres ──────────────────────────────────────────────
+            shownWhen { spheres().isNotEmpty() }.padded.col {
+                h3 { content = "Photo Spheres" }
+                scrolling.row {
+                    forEach(spheres) { path ->
+                        col {
+                            sizedBox(SizeConstraints(width = 8.rem, height = 4.rem)).button {
+                                image { source = localImage(path) }
+                                onClick { GlobalNavigator.main.navigate(SphereViewerPage(path)) }
+                            }
+                            if (rightEyePath(path) != null) subtext("3D")
+                            button {
+                                icon(Icon.delete, "Delete photo sphere")
+                                onClick {
+                                    dialog { close ->
+                                        card.padded.col {
+                                            h2 { content = "Delete Photo Sphere" }
+                                            text("Delete this photo sphere from the app? The copy in Pictures/Prescent/PhotoSphere is kept.")
+                                            row {
+                                                expanding.button {
+                                                    text("Cancel")
+                                                    onClick { close() }
+                                                }
+                                                expanding.important.button {
+                                                    text("Delete")
+                                                    onClick {
+                                                        deletePhotoSphereFromDisk(path)
+                                                        spheres.value = spheres.value - path
+                                                        close()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -97,17 +137,13 @@ class GalleryPage : Page, FullscreenPage {
                                 bracketSet.paths.forEach { path ->
                                     sizedBox(SizeConstraints(width = 4.rem, height = 4.rem)).button {
                                         image {
-                                            source = ImageRemote(
-                                                if (path.startsWith("/")) "file://$path" else path
-                                            )
+                                            source = localImage(path)
                                         }
                                         onClick {
                                             dialog { close ->
                                                 frame {
                                                     image {
-                                                        source = ImageRemote(
-                                                            if (path.startsWith("/")) "file://$path" else path
-                                                        )
+                                                        source = localImage(path)
                                                     }
                                                     atTopStart.button {
                                                         icon(Icon.close, "Close")
@@ -192,6 +228,7 @@ class GalleryPage : Page, FullscreenPage {
             loadFavorites()
             val sets = loadBracketSetsFromDisk()
             bracketSets.value = sets
+            spheres.value = loadPhotoSpheresFromDisk()
         }
     }
 
@@ -201,7 +238,9 @@ class GalleryPage : Page, FullscreenPage {
             if (!raw.isNullOrBlank() && raw != "[]") {
                 favoriteFolders.value = Json.decodeFromString<List<String>>(raw).toSet()
             }
-        } catch (e: Exception) { }
+        } catch (e: Exception) {
+            Log.tag("GalleryPage").warn("Failed to load favorite folders", e)
+        }
     }
 
     private fun deleteBracketSet(bracketSet: BracketSet) {
@@ -212,3 +251,7 @@ class GalleryPage : Page, FullscreenPage {
 
 expect fun loadBracketSetsFromDisk(): List<GalleryPage.BracketSet>
 expect fun deleteBracketSetFromDisk(bracketSet: GalleryPage.BracketSet)
+
+/** Returns the paths of stitched photo spheres saved by the app, newest first. */
+expect fun loadPhotoSpheresFromDisk(): List<String>
+expect fun deletePhotoSphereFromDisk(path: String)

@@ -40,11 +40,8 @@ class LoginPage : Page, FullscreenPage {
                     emailProof = api.userAuth.email,
                     oneTimePasswordProof = api.userAuth.totp,
                     backupCodeProof = api.userAuth.backupCode,
-//                    webAuthNProof = api.webAuthNProof,
-//                    webAuthNIncludePasskeyUI = true,
                     passwordProof = api.userAuth.password,
                 ),
-//                subjectPath = "user",
                 subject = api.userAuth
             ) { token ->
                 sessionToken set token

@@ -57,7 +57,7 @@ mcp__claude-in-chrome__find(tabId=..., query='login button')
 ## Configuration Files
 
 - `settings.testing.json` - Server settings (port 8081, debug mode, console email)
-- `apps/vite.config.mjs` - Vite config (port 8941, proxy to 8081)
+- `apps/vite/vite.config.mjs` - Vite config (port 8941, proxy to 8081)
 
 ## Generated Files (gitignored)
 

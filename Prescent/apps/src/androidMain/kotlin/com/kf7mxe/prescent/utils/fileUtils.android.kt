@@ -35,3 +35,24 @@ actual suspend fun copyFileReferencesToPaths(fileRefs: List<FileReference>): Lis
 
     return result
 }
+
+// Claude: bounded-storage sweep run at startup. Capture trees under filesDir are app data
+// (the gallery reads them), so they get a long TTL; everything under cacheDir is disposable
+// previews/imports and gets a short one.
+fun cleanupOldFiles() {
+    val context = AndroidAppContext.applicationCtx
+    val now = System.currentTimeMillis()
+    val thirtyDays = 30L * 24 * 60 * 60 * 1000
+    val sevenDays = 7L * 24 * 60 * 60 * 1000
+
+    for (name in listOf("captures", "brackets", "nightsight", "focusstack", "spatial", "quadbayer")) {
+        File(context.filesDir, name).listFiles()?.forEach { entry ->
+            if (now - entry.lastModified() > thirtyDays) entry.deleteRecursively()
+        }
+    }
+    context.cacheDir.listFiles()?.forEach { entry ->
+        if (now - entry.lastModified() > sevenDays) {
+            if (entry.isDirectory) entry.deleteRecursively() else entry.delete()
+        }
+    }
+}

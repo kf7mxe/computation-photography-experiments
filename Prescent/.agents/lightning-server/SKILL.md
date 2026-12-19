@@ -1618,7 +1618,7 @@ When setting up testing infrastructure for multi-project development, follow the
 ```
 
 ```javascript
-// apps/vite.config.mjs (for frontend)
+// apps/vite/vite.config.mjs (for frontend)
 export default {
   server: {
     port: 8942,  // Frontend port

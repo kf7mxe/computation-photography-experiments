@@ -1,12 +1,11 @@
 package com.kf7mxe.prescent.views
 
+import com.lightningkite.kiteui.Log
 import com.lightningkite.kiteui.Routable
 import com.lightningkite.kiteui.navigation.Page
 import com.lightningkite.kiteui.navigation.pageNavigator
 import com.lightningkite.kiteui.views.*
 import com.lightningkite.kiteui.views.direct.*
-import com.kf7mxe.prescent.FcmToken
-import com.kf7mxe.prescent.fcmToken
 import com.kf7mxe.prescent.sdk.currentSession
 import com.kf7mxe.prescent.sdk.sessionToken
 import com.lightningkite.reactive.context.invoke
@@ -29,20 +28,12 @@ class HomePage : Page {
             expanding.space()
 
             important.buttonTheme.button {
-                centered.text("Test Notifications")
-                ::enabled { fcmToken() != null }
-                onClick {
-                    currentSession()?.api?.fcmToken?.testInAppNotifications(FcmToken.ID(fcmToken()!!))
-                }
-            }
-
-            important.buttonTheme.button {
                 centered.text("Logout")
                 onClick {
                     try {
                         currentSession()?.api?.userAuth?.terminateSession()
-                    } catch (_: Exception) {
-
+                    } catch (e: Exception) {
+                        Log.tag("HomeScreen").warn("terminateSession failed", e)
                     } finally {
                         sessionToken set null
                         context.pageNavigator.reset(LoginPage())

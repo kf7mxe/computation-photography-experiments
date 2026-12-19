@@ -46,52 +46,12 @@ import kotlin.math.min
 
 actual suspend fun processHdr(
     images: List<String>,
-    algorithm: String,
-    alignment: String,
-    contrastWeight: Float,
-    saturationWeight: Float,
-    exposureWeight: Float,
-    gamma: Float,
-    intensity: Float,
-    lightAdaptation: Float,
-    colorAdaptation: Float,
-    dragoBias: Float,
-    mantiukScale: Float,
-    ghostingStrength: Float,
-    cropAfterAlignment: Boolean,
-    fattalAlpha: Float,
-    fattalBeta: Float,
-    fattalColorSaturation: Float,
-    icam06ChromaticAdaptation: Float,
-    icam06LocalAdaptation: Float,
-    surrealAmount: Float,
-    maxSize: Int,
-    pyramidNoiseStrength: Float,
-    enableHotPixelFix: Boolean,
-    enableCACorrection: Boolean,
-    enableLensCorrection: Boolean,
-    enableSmartNR: Boolean,
-    enableContrastSharpening: Boolean,
-    smartFrameSelection: Boolean,
-    guidedFusionLevels: Int,
-    guidedFusionSigmaColor: Float,
-    guidedFusionSigmaSpace: Float,
-    retinexSigma: Float,
-    retinexCompression: Float,
-    retinexGamma: Float,
-    saliencyWeight: Float,
-    enableJointDenoise: Boolean,
-    enableDehaze: Boolean,
-    dehazePatchSize: Int,
-    dehazeOmega: Float,
-    superResolutionScale: Int,
-    artisticEffect: String,
-    artisticOrtonBlurRadius: Int,
-    artisticOrtonOpacity: Float,
-    artisticMiniatureFocusY: Float,
-    artisticMiniatureBlurHeight: Float,
-    artisticBokehRadius: Int
+    settings: HdrSettings,
+    maxSize: Int
 ): String? = withContext(Dispatchers.IO) {
+    // The body keeps reading the tuning knobs as plain names via with(settings);
+    // its original indentation is left flat to keep this refactor's diff small.
+    with(settings) {
     val context = AndroidAppContext.applicationCtx
     val mats = mutableListOf<Mat>()
     val isPreview = maxSize > 0
@@ -208,10 +168,8 @@ actual suspend fun processHdr(
             }
         }
         trackAll(alignedMats)
-        // After alignment, original mats are fully superseded — release early
-        for (i in mats.indices) { try { mats[i].release() } catch (_: Exception) {} }
-        mats.clear()
-        System.gc()
+        // Originals are either already released by the replace-guards above or still
+        // aliased by alignedMats; releasing them here would free Mats still in use.
 
         val croppedMats = if (cropAfterAlignment) cropValidRegion(alignedMats) else alignedMats
         trackAll(croppedMats)
@@ -227,39 +185,41 @@ actual suspend fun processHdr(
             return@withContext null
         }
 
+        // Ghost removal works on the frames before merging so every algorithm benefits
+        val mergeFrames = if (ghostingStrength > 0.01f) deghostFrames(croppedMats, ghostingStrength).also { trackAll(it) } else croppedMats
         resultMat = trackedMat()
         when (algorithm) {
             "Hybrid" -> {
-                hybridToneMap(croppedMats, resultMat, surrealAmount,
+                hybridToneMap(mergeFrames, resultMat, surrealAmount,
                     gamma, intensity, lightAdaptation, colorAdaptation,
                     fattalAlpha, fattalBeta, fattalColorSaturation)
             }
             "Contrast Optimizer" -> {
-                contrastOptimizer(croppedMats, resultMat, surrealAmount,
+                contrastOptimizer(mergeFrames, resultMat, surrealAmount,
                     contrastWeight, saturationWeight, exposureWeight,
                     fattalAlpha, fattalBeta)
             }
             "Durand" -> {
-                durandToneMap(croppedMats, resultMat, surrealAmount,
+                durandToneMap(mergeFrames, resultMat, surrealAmount,
                     gamma, saturationWeight, fattalAlpha)
             }
             "CLAHE Boost" -> {
-                claheToneMap(croppedMats, resultMat, surrealAmount,
+                claheToneMap(mergeFrames, resultMat, surrealAmount,
                     contrastWeight, saturationWeight, exposureWeight)
             }
             "Mertens" -> {
                 val merger = Photo.createMergeMertens(contrastWeight, saturationWeight, exposureWeight)
-                merger.process(croppedMats, resultMat)
+                merger.process(mergeFrames, resultMat)
             }
             "Pyramid Fusion" -> {
                 try {
                     val cfg = PyramidMergeConfig(noiseStrength = pyramidNoiseStrength.toDouble())
-                    val pyramidResult = laplacianPyramidFusion(croppedMats, cfg)
+                    val pyramidResult = laplacianPyramidFusion(mergeFrames, cfg)
                     if (pyramidResult.empty()) {
                         Log.e("HdrProcessor", "laplacianPyramidFusion returned empty Mat!")
                         // Fall back to Mertens
                         val merger = Photo.createMergeMertens(contrastWeight, saturationWeight, exposureWeight)
-                        merger.process(croppedMats, resultMat)
+                        merger.process(mergeFrames, resultMat)
                     } else {
                         pyramidResult.convertTo(resultMat, CvType.CV_32FC3, 1.0 / 255.0)
                         pyramidResult.release()
@@ -267,7 +227,7 @@ actual suspend fun processHdr(
                 } catch (e: Exception) {
                     Log.e("HdrProcessor", "Pyramid Fusion failed, falling back to Mertens", e)
                     val merger = Photo.createMergeMertens(contrastWeight, saturationWeight, exposureWeight)
-                    merger.process(croppedMats, resultMat)
+                    merger.process(mergeFrames, resultMat)
                 }
             }
             "Guided Fusion" -> {
@@ -276,7 +236,7 @@ actual suspend fun processHdr(
                     sigmaColor = guidedFusionSigmaColor.toDouble(),
                     sigmaSpace = guidedFusionSigmaSpace.toDouble()
                 )
-                val guidedResult = multiScaleGuidedFusion(croppedMats, cfg)
+                val guidedResult = multiScaleGuidedFusion(mergeFrames, cfg)
                 guidedResult.convertTo(resultMat, CvType.CV_32FC3, 1.0 / 255.0)
                 guidedResult.release()
             }
@@ -286,7 +246,7 @@ actual suspend fun processHdr(
                     compression = retinexCompression.toDouble(),
                     gamma = retinexGamma.toDouble()
                 )
-                val retinexResult = retinexToneMap(croppedMats, cfg)
+                val retinexResult = retinexToneMap(mergeFrames, cfg)
                 retinexResult.convertTo(resultMat, CvType.CV_32FC3, 1.0 / 255.0)
                 retinexResult.release()
             }
@@ -297,12 +257,12 @@ actual suspend fun processHdr(
                     saturationWeight = saturationWeight.toDouble(),
                     exposureWeight = exposureWeight.toDouble()
                 )
-                val salResult = saliencyWeightedFusion(croppedMats, cfg)
+                val salResult = saliencyWeightedFusion(mergeFrames, cfg)
                 salResult.convertTo(resultMat, CvType.CV_32FC3, 1.0 / 255.0)
                 salResult.release()
             }
             "Reinhard", "Drago", "Mantiuk", "Fattal", "iCam06" -> {
-                val numImages = croppedMats.size
+                val numImages = mergeFrames.size
                 val times = MatOfFloat()
                 val timeValues = FloatArray(numImages) { i ->
                     val evStep = 4.0f / (numImages - 1)
@@ -312,10 +272,10 @@ actual suspend fun processHdr(
                 times.fromArray(*timeValues)
                 val calibrate = Photo.createCalibrateDebevec()
                 response_debevec = Mat()
-                calibrate.process(croppedMats, response_debevec, times)
+                calibrate.process(mergeFrames, response_debevec, times)
                 val merge = Photo.createMergeDebevec()
                 hdrMat_debevec = Mat()
-                merge.process(croppedMats, hdrMat_debevec, times, response_debevec)
+                merge.process(mergeFrames, hdrMat_debevec, times, response_debevec)
                 rgb32f_debevec = Mat()
                 hdrMat_debevec.convertTo(rgb32f_debevec, CvType.CV_32F)
                 when (algorithm) {
@@ -340,9 +300,11 @@ actual suspend fun processHdr(
                     }
                     "Fattal" -> {
                         fattalToneMap(rgb32f_debevec!!, resultMat, fattalAlpha, fattalBeta, fattalColorSaturation)
+                        Core.pow(resultMat, 1.0 / gamma, resultMat)
                     }
                     "iCam06" -> {
                         icam06ToneMap(rgb32f_debevec!!, resultMat, icam06ChromaticAdaptation, icam06LocalAdaptation, saturationWeight)
+                        Core.pow(resultMat, 1.0 / gamma, resultMat)
                     }
                 }
                 rgb32f_debevec?.release(); rgb32f_debevec = null
@@ -352,22 +314,17 @@ actual suspend fun processHdr(
             }
             else -> {
                 val merger = Photo.createMergeMertens(contrastWeight, saturationWeight, exposureWeight)
-                merger.process(croppedMats, resultMat)
+                merger.process(mergeFrames, resultMat)
             }
         }
         croppedMats.forEach { it.release() }
+        if (mergeFrames !== croppedMats) mergeFrames.forEach { it.release() }
         if (resultMat.empty()) {
             resultMat.release()
             return@withContext null
         }
 
-        // Ghost reduction: post-process on tonemapped float output (doesn't corrupt exposure brackets)
-        ghostFree = if (ghostingStrength > 0.01f) {
-            val reduced = track(Mat())
-            reduceGhostArtifacts(resultMat, reduced, ghostingStrength)
-            resultMat?.release(); resultMat = null
-            reduced
-        } else resultMat
+        ghostFree = resultMat
 
         // Post-processing on uint8 (smart NR, contrast sharpening, dehaze, artistic)
         post8 = track(Mat())
@@ -394,9 +351,8 @@ actual suspend fun processHdr(
             post8.release(); post8 = next
         }
         if (superResolutionScale > 1) {
-            Log.d("HdrProcessor", "Applying super resolution ${superResolutionScale}x")
-            val srList = listOf(post8)
-            val next = track(multiFrameSuperResolution(srList, SuperResConfig(scaleFactor = superResolutionScale)))
+            Log.d("HdrProcessor", "Upscaling ${superResolutionScale}x")
+            val next = track(upscaleImage(post8, superResolutionScale))
             post8.release(); post8 = next
         }
         if (artisticEffect != "None") {
@@ -456,6 +412,7 @@ actual suspend fun processHdr(
         rgb32f_debevec?.release()
         response_debevec?.release()
         System.gc()
+    }
     }
 }
 
@@ -631,7 +588,8 @@ private fun durandToneMap(
 
     // 4. Bilateral filter on log-luminance (edge-preserving base)
     val d = ((detailRadius * 60.0 + 5.0).toInt() or 1).coerceIn(5, 65)
-    val sigmaColor = 30.0; val sigmaSpace = 30.0
+    // Claude: log-luminance spans a few units, so 0.4 is Durand & Dorsey's edge threshold (30 would be a plain blur)
+    val sigmaColor = 0.4; val sigmaSpace = 30.0
     val baseLog = Mat()
     Imgproc.bilateralFilter(logLum, baseLog, d, sigmaColor, sigmaSpace)
 
@@ -656,19 +614,9 @@ private fun durandToneMap(
     val newLum = Mat()
     Core.exp(newLogLum, newLum)
 
-    // 8. Color ratio: newLum / lum, with saturation control
-    val ratio = Mat()
-    Core.divide(newLum, lum, ratio)
-
-    // Saturation: pow(ratio, 1-sat) desaturates less when ratio varies
-    Core.pow(ratio, (1.0 - saturationWeight * 0.3).toDouble(), ratio)
-
-    val channels = mutableListOf<Mat>()
-    Core.split(hdr32f, channels)
-    for (ch in channels) {
-        Core.multiply(ch, ratio, ch)
-    }
-    Core.merge(channels, output)
+    // 8. Radiance has an arbitrary scale, so map its 99.5th percentile to white before recolouring
+    Core.multiply(newLum, Scalar(1.0 / percentile(newLum, 0.995).coerceAtLeast(1e-6)), newLum)
+    recolor(hdr32f, lum, newLum, saturationWeight.toDouble(), output)
 
     // Apply gamma correction
     val gammaInv = 1.0 / gamma.toDouble()
@@ -677,8 +625,7 @@ private fun durandToneMap(
     hdrMat.release(); hdr32f.release(); lum.release()
     logLum.release(); baseLog.release(); detailLog.release()
     compressedBase.release(); boostedDetail.release()
-    newLogLum.release(); newLum.release(); ratio.release()
-    channels.forEach { it.release() }
+    newLogLum.release(); newLum.release()
 }
 
 // ── CLAHE Boost: Mertens + adaptive histogram equalization on luminance ──
@@ -775,16 +722,19 @@ private fun alignECC(mats: List<Mat>): List<Mat> {
         Imgproc.cvtColor(mat, gray, Imgproc.COLOR_RGB2GRAY)
         val warpMat = Mat.eye(3, 3, CvType.CV_32F)
         val criteria = TermCriteria(TermCriteria.COUNT + TermCriteria.EPS, 50, 1e-4)
+        val warped = Mat()
         try {
             Video.findTransformECC(refGray, gray, warpMat, Video.MOTION_HOMOGRAPHY, criteria)
-            val warped = Mat()
-            Imgproc.warpPerspective(mat, warped, warpMat, mats[refIdx].size())
+            // Claude: ECC returns the template→input map, so it must be applied inverted
+            Imgproc.warpPerspective(mat, warped, warpMat, mats[refIdx].size(), Imgproc.INTER_LINEAR + Imgproc.WARP_INVERSE_MAP)
             result.add(warped)
         } catch (e: Exception) {
             Log.e("HdrProcessor", "ECC failed for image $i", e)
+            warped.release()
             result.add(mat.clone())
+        } finally {
+            warpMat.release(); gray.release()
         }
-        gray.release()
     }
     refGray.release()
     return result
@@ -801,48 +751,63 @@ private fun alignFeature(mats: List<Mat>): List<Mat> {
     orb.detectAndCompute(refGray, Mat(), refKp, refDesc)
     val matcher = DescriptorMatcher.create(DescriptorMatcher.BRUTEFORCE_HAMMING)
     val result = mutableListOf<Mat>()
-    mats.forEachIndexed { i, mat ->
-        if (i == refIdx) { result.add(mat.clone()); return@forEachIndexed }
-        val gray = Mat()
-        Imgproc.cvtColor(mat, gray, Imgproc.COLOR_RGB2GRAY)
-        val kp = MatOfKeyPoint()
-        val desc = Mat()
-        orb.detectAndCompute(gray, Mat(), kp, desc)
-        val matches = MatOfDMatch()
-        matcher.match(refDesc, desc, matches)
-        val matchArr = matches.toArray()
-        val goodMatches = if (matchArr.size >= 8) {
-            val minDist = matchArr.minOf { it.distance }
-            matchArr.filter { it.distance <= max(3.0f * minDist, 30.0f) }
-        } else emptyList()
-        if (goodMatches.size >= 8) {
-            val refKpArr = refKp.toArray()
-            val kpArr = kp.toArray()
-            val refArr = Array(goodMatches.size) { Point() }
-            val imgArr = Array(goodMatches.size) { Point() }
-            goodMatches.forEachIndexed { idx, dm ->
-                refArr[idx] = refKpArr[dm.queryIdx].pt
-                imgArr[idx] = kpArr[dm.trainIdx].pt
+    try {
+        mats.forEachIndexed { i, mat ->
+            if (i == refIdx) { result.add(mat.clone()); return@forEachIndexed }
+            val gray = Mat()
+            val kp = MatOfKeyPoint()
+            val desc = Mat()
+            val matches = MatOfDMatch()
+            try {
+                Imgproc.cvtColor(mat, gray, Imgproc.COLOR_RGB2GRAY)
+                orb.detectAndCompute(gray, Mat(), kp, desc)
+                matcher.match(refDesc, desc, matches)
+                val matchArr = matches.toArray()
+                val goodMatches = if (matchArr.size >= 8) {
+                    val minDist = matchArr.minOf { it.distance }
+                    matchArr.filter { it.distance <= max(3.0f * minDist, 30.0f) }
+                } else emptyList()
+                if (goodMatches.size >= 8) {
+                    val refKpArr = refKp.toArray()
+                    val kpArr = kp.toArray()
+                    val refArr = Array(goodMatches.size) { Point() }
+                    val imgArr = Array(goodMatches.size) { Point() }
+                    goodMatches.forEachIndexed { idx, dm ->
+                        refArr[idx] = refKpArr[dm.queryIdx].pt
+                        imgArr[idx] = kpArr[dm.trainIdx].pt
+                    }
+                    val refPts = MatOfPoint2f().apply { fromArray(*refArr) }
+                    val imgPts = MatOfPoint2f().apply { fromArray(*imgArr) }
+                    val mask = MatOfByte()
+                    try {
+                        val homography = Calib3d.findHomography(imgPts, refPts, Calib3d.RANSAC, 5.0, mask)
+                        if (homography != null) {
+                            val warped = Mat()
+                            try {
+                                Imgproc.warpPerspective(mat, warped, homography, mats[refIdx].size())
+                            } catch (e: Exception) {
+                                warped.release()
+                                throw e
+                            } finally {
+                                homography.release()
+                            }
+                            result.add(warped)
+                        } else {
+                            result.add(mat.clone())
+                        }
+                    } finally {
+                        refPts.release(); imgPts.release(); mask.release()
+                    }
+                } else {
+                    result.add(mat.clone())
+                }
+            } finally {
+                matches.release(); desc.release(); kp.release(); gray.release()
             }
-            val refPts = MatOfPoint2f().apply { fromArray(*refArr) }
-            val imgPts = MatOfPoint2f().apply { fromArray(*imgArr) }
-            val mask = MatOfByte()
-            val homography = Calib3d.findHomography(imgPts, refPts, Calib3d.RANSAC, 5.0, mask)
-            if (homography != null) {
-                val warped = Mat()
-                Imgproc.warpPerspective(mat, warped, homography, mats[refIdx].size())
-                result.add(warped)
-                homography.release()
-            } else {
-                result.add(mat.clone())
-            }
-            refPts.release(); imgPts.release(); mask.release()
-        } else {
-            result.add(mat.clone())
         }
-        matches.release(); desc.release(); kp.release(); gray.release()
+    } finally {
+        refGray.release(); refKp.release(); refDesc.release()
     }
-    refGray.release(); refKp.release(); refDesc.release()
     return result
 }
 
@@ -851,9 +816,9 @@ private fun alignFeature(mats: List<Mat>): List<Mat> {
 private fun cropValidRegion(mats: List<Mat>): List<Mat> {
     if (mats.isEmpty()) return mats
     val h = mats[0].rows(); val w = mats[0].cols()
-    val borderFrac = 0.05
-    var top = Int.MAX_VALUE; var bottom = 0
-    var left = Int.MAX_VALUE; var right = 0
+    // Claude: warped-in black borders are exact zeros, so every frame's valid area must be intersected
+    var top = 0; var bottom = h
+    var left = 0; var right = w
     mats.forEach { mat ->
         val gray = Mat()
         Imgproc.cvtColor(mat, gray, Imgproc.COLOR_RGB2GRAY)
@@ -861,34 +826,18 @@ private fun cropValidRegion(mats: List<Mat>): List<Mat> {
         Core.compare(gray, Scalar(0.0), mask, Core.CMP_NE)
         val r = Imgproc.boundingRect(mask)
         if (r.area() > 0) {
-            left = minOf(left, r.x); top = minOf(top, r.y)
-            right = maxOf(right, r.x + r.width); bottom = maxOf(bottom, r.y + r.height)
+            left = maxOf(left, r.x); top = maxOf(top, r.y)
+            right = minOf(right, r.x + r.width); bottom = minOf(bottom, r.y + r.height)
         }
         gray.release(); mask.release()
     }
-    left = maxOf(left - (w * borderFrac).toInt(), 0)
-    top = maxOf(top - (h * borderFrac).toInt(), 0)
-    right = minOf(right + (w * borderFrac).toInt(), w - 1)
-    bottom = minOf(bottom + (h * borderFrac).toInt(), h - 1)
+    // Small inset hides the interpolated edge pixels.
+    val insetX = (w * 0.005).toInt(); val insetY = (h * 0.005).toInt()
+    left += insetX; right -= insetX; top += insetY; bottom -= insetY
     val cropW = right - left; val cropH = bottom - top
-    if (cropW <= 0 || cropH <= 0) return mats
+    if (cropW <= 0 || cropH <= 0 || (cropW == w && cropH == h)) return mats
     val rect = org.opencv.core.Rect(left, top, cropW, cropH)
     return mats.map { Mat(it, rect) }
-}
-
-// ── Ghost Artifact Reduction (post-process on tonemapped float output) ────
-
-private fun reduceGhostArtifacts(rgb: Mat, output: Mat, strength: Float) {
-    Log.d("HdrProcessor", "Reducing ghost artifacts (strength=$strength)")
-
-    val kSize = (strength * 30.0 + 3.0).toInt() or 1
-    val blurred = Mat()
-    Imgproc.GaussianBlur(rgb, blurred, Size(kSize.toDouble(), kSize.toDouble()), 0.0)
-
-    val blend = (strength.toDouble() * 0.4).coerceAtMost(0.6)
-    Core.addWeighted(rgb, 1.0 - blend, blurred, blend, 0.0, output)
-
-    blurred.release()
 }
 
 // ── Fattal Gradient Domain Tone Mapping ──────────────────────────────────
@@ -959,28 +908,18 @@ private fun fattalToneMap(
     val outLum = Mat()
     Core.exp(recon, outLum)
     Core.subtract(outLum, Scalar(eps), outLum)
+    Core.max(outLum, Scalar(0.0), outLum)
+    Core.multiply(outLum, Scalar(1.0 / percentile(outLum, 0.995).coerceAtLeast(1e-6)), outLum)
 
-    // Recombine with color
-    val invLum = Mat()
-    Core.divide(1.0, lum, invLum)
-    val ratio = Mat()
-    Core.multiply(invLum, outLum, ratio)
-    Core.pow(ratio, colorSat.toDouble(), ratio)
+    recolor(rgb32f, lum, outLum, colorSat.toDouble(), output)
 
-    val channels = mutableListOf<Mat>()
-    Core.split(rgb32f, channels)
-    for (c in channels) {
-        Core.multiply(c, ratio, c)
-    }
-    Core.merge(channels, output)
-    channels.forEach { it.release() }
-
-    lum.release(); logLum.release(); recon.release()
-    outLum.release(); invLum.release(); ratio.release()
+    lum.release(); logLum.release(); recon.release(); outLum.release()
     gPyr.forEach { it.release() }; lPyr.forEach { it.release() }
 }
 
-// ── iCam06 Perceptual Tone Mapping ───────────────────────────────────────
+// ── iCam06-style local adaptation ────────────────────────────────────────
+// Luminance is compressed by its own blurred neighbourhood (Naka-Rushton style);
+// colour follows as (C/L)^saturation, optionally pulled toward neutral by chromAdaptStrength.
 
 private fun icam06ToneMap(
     rgb32f: Mat, output: Mat,
@@ -989,86 +928,39 @@ private fun icam06ToneMap(
     Log.d("HdrProcessor", "iCam06 (chromAdapt=${chromAdaptStrength}, localAdaptKernel=${localAdaptKernel}, saturation=${colorSat})")
 
     val eps = 1e-6
-    val rows = rgb32f.rows()
-    val cols = rgb32f.cols()
+    val lum = Mat()
+    Imgproc.cvtColor(rgb32f, lum, Imgproc.COLOR_RGB2GRAY)
+    Core.max(lum, Scalar(eps), lum)
+    // Claude: Debevec radiance has an arbitrary scale; the adaptation curve below assumes white ≈ 1
+    Core.multiply(lum, Scalar(1.0 / percentile(lum, 0.995)), lum)
 
-    val channels = mutableListOf<Mat>()
-    Core.split(rgb32f, channels)
-    val r = channels[0]; val g = channels[1]; val b = channels[2]
+    val sigma = (localAdaptKernel * 0.05 * minOf(lum.rows(), lum.cols())).coerceAtLeast(1.0)
+    val kSize = ((sigma * 4).toInt() or 1).coerceAtLeast(3)
+    val local = Mat()
+    Imgproc.GaussianBlur(lum, local, Size(kSize.toDouble(), kSize.toDouble()), sigma)
+    Core.max(local, Scalar(eps), local)
+    Core.pow(local, 0.7, local)
 
-    val X = Mat.zeros(rows, cols, CvType.CV_32F)
-    val Y = Mat.zeros(rows, cols, CvType.CV_32F)
-    val Z = Mat.zeros(rows, cols, CvType.CV_32F)
+    val denom = Mat()
+    Core.add(lum, local, denom)
+    val lumOut = Mat()
+    Core.divide(lum, denom, lumOut)
+    Core.multiply(lumOut, Scalar(1.0 / percentile(lumOut, 0.995).coerceAtLeast(eps)), lumOut)
 
-    Core.scaleAdd(r, 0.4124564, X, X)
-    Core.scaleAdd(g, 0.3575761, X, X)
-    Core.scaleAdd(b, 0.1804375, X, X)
+    // Chromatic adaptation: blend each channel toward the (normalised) luminance
+    val scaledRgb = Mat()
+    val radianceLum = Mat()
+    Imgproc.cvtColor(rgb32f, radianceLum, Imgproc.COLOR_RGB2GRAY)
+    Core.max(radianceLum, Scalar(eps), radianceLum)
+    val a = chromAdaptStrength.toDouble()
+    val grey = Mat()
+    Imgproc.cvtColor(radianceLum, grey, Imgproc.COLOR_GRAY2RGB)
+    Core.addWeighted(rgb32f, a, grey, 1.0 - a, 0.0, scaledRgb)
 
-    Core.scaleAdd(r, 0.2126729, Y, Y)
-    Core.scaleAdd(g, 0.7151522, Y, Y)
-    Core.scaleAdd(b, 0.0721750, Y, Y)
+    recolor(scaledRgb, radianceLum, lumOut, colorSat.toDouble(), output)
 
-    Core.scaleAdd(r, 0.0193339, Z, Z)
-    Core.scaleAdd(g, 0.1191920, Z, Z)
-    Core.scaleAdd(b, 0.9503041, Z, Z)
-
-    val adaptedX = Mat()
-    val adaptedZ = Mat()
-    Core.addWeighted(X, chromAdaptStrength.toDouble(), Y, (1.0 - chromAdaptStrength), 0.0, adaptedX)
-    Core.addWeighted(Z, chromAdaptStrength.toDouble(), Y, (1.0 - chromAdaptStrength), 0.0, adaptedZ)
-
-    val localAdapt = Mat()
-    val kSize = ((localAdaptKernel * 15.0).toInt() or 1).coerceAtLeast(3)
-    Imgproc.GaussianBlur(Y, localAdapt, Size(kSize.toDouble(), kSize.toDouble()), 0.0)
-    Core.add(localAdapt, Scalar(eps), localAdapt)
-
-    val localPow = Mat()
-    Core.pow(localAdapt, 0.7, localPow)
-    val yDenom = Mat()
-    Core.add(Y, localPow, yDenom)
-    val yOut = Mat()
-    Core.divide(Y, yDenom, yOut)
-
-    val yRatio = Mat()
-    Core.divide(yOut, Y, yRatio)
-    val xOut = Mat()
-    val zOut = Mat()
-    Core.multiply(adaptedX, yRatio, xOut)
-    Core.multiply(adaptedZ, yRatio, zOut)
-
-    Core.pow(yRatio, (1.0 - colorSat).toDouble(), yRatio)
-    Core.multiply(xOut, yRatio, xOut)
-    Core.multiply(yOut, yRatio, yOut)
-    Core.multiply(zOut, yRatio, zOut)
-
-    val outR = Mat.zeros(rows, cols, CvType.CV_32F)
-    val outG = Mat.zeros(rows, cols, CvType.CV_32F)
-    val outB = Mat.zeros(rows, cols, CvType.CV_32F)
-
-    Core.scaleAdd(xOut, 3.2404542, outR, outR)
-    Core.scaleAdd(yOut, -1.5371385, outR, outR)
-    Core.scaleAdd(zOut, -0.4985314, outR, outR)
-
-    Core.scaleAdd(xOut, -0.9692660, outG, outG)
-    Core.scaleAdd(yOut, 1.8760108, outG, outG)
-    Core.scaleAdd(zOut, 0.0415560, outG, outG)
-
-    Core.scaleAdd(xOut, 0.0556434, outB, outB)
-    Core.scaleAdd(yOut, -0.2040259, outB, outB)
-    Core.scaleAdd(zOut, 1.0572252, outB, outB)
-
-    for (c in listOf(outR, outG, outB)) {
-        Core.max(c, Scalar(0.0), c)
-        Core.min(c, Scalar(1.0), c)
-    }
-    Core.merge(listOf(outR, outG, outB), output)
-
-    channels.forEach { it.release() }
-    X.release(); Y.release(); Z.release()
-    adaptedX.release(); adaptedZ.release()
-    localAdapt.release(); localPow.release(); yDenom.release()
-    yOut.release(); yRatio.release(); xOut.release(); zOut.release()
-    outR.release(); outG.release(); outB.release()
+    lum.release(); local.release(); denom.release(); lumOut.release()
+    scaledRgb.release(); radianceLum.release(); grey.release()
 }
 
 // ── Utility Functions ─────────────────────────────────────────────────────

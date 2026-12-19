@@ -47,6 +47,11 @@ dependencies {
     testImplementation(kotlin("test"))
 }
 
+// Single-target module: there is no kspCommonMainKotlinMetadata task to wait for.
+ksp {
+    arg("lightningdb.singleTarget", "true")
+}
+
 kotlin {
     sourceSets.main {
         kotlin.srcDir("build/generated/ksp/main/kotlin")

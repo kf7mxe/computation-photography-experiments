@@ -29,9 +29,11 @@ class NightSightPage(val frames: List<String> = listOf()) : Page, FullscreenPage
     val useDarkFrame = Signal(false)
     val darkFramePath = Signal<String?>(null)
     val isProcessing = Signal(false)
+    val previewProcessing = Signal(false)
     val previewPath = Signal<String?>(null)
     val resultPath = Signal<String?>(null)
     val saveSuccess = Signal(false)
+    val error = Signal<String?>(null)
 
     private var previewJob: Job? = null
 
@@ -55,7 +57,7 @@ class NightSightPage(val frames: List<String> = listOf()) : Page, FullscreenPage
                 padded.scrolling.row {
                     frames.forEach { path ->
                         sizedBox(SizeConstraints(width = 4.rem, height = 4.rem)).image {
-                            source = ImageRemote(if (path.startsWith("/")) "file://$path" else path)
+                            source = localImage(path)
                         }
                     }
                 }
@@ -75,24 +77,20 @@ class NightSightPage(val frames: List<String> = listOf()) : Page, FullscreenPage
                 }
 
                 // ── Lucky Pre-filter ─────────────────────────────────────
-                reactive {
-                    val algo = nsAlgorithm()
-                    if (algo.supportsLuckyPreFilter) {
-                        card.padded.col {
-                            h2 { content = "Combine: Lucky Frame Selection" }
-                            text("Selects sharpest frames before stacking — removes motion blur")
-                            row {
-                                text("Enable")
-                                switch { checked bind useLucky }
-                            }
-                            shownWhen { useLucky() }.col {
-                                text { ::content { "Keep sharpest ${(luckyFraction() * 100).toInt()}% of frames" } }
-                                slider { range(0.2f, 1.0f, 0.05f); value.bind(luckyFraction) }
-                            }
-                        }
-                    } else {
-                        useLucky.value = false
+                shownWhen { nsAlgorithm().supportsLuckyPreFilter }.card.padded.col {
+                    h2 { content = "Combine: Lucky Frame Selection" }
+                    text("Selects sharpest frames before stacking — removes motion blur")
+                    row {
+                        text("Enable")
+                        switch { checked bind useLucky }
                     }
+                    shownWhen { useLucky() }.col {
+                        text { ::content { "Keep sharpest ${(luckyFraction() * 100).toInt()}% of frames" } }
+                        slider { range(0.2f, 1.0f, 0.05f); value.bind(luckyFraction) }
+                    }
+                }
+                reactive {
+                    if (!nsAlgorithm().supportsLuckyPreFilter) useLucky.value = false
                 }
 
                 // ── Dark Frame Subtraction ──────────────────────────────
@@ -124,11 +122,10 @@ class NightSightPage(val frames: List<String> = listOf()) : Page, FullscreenPage
                                 onClick { darkFramePath.value = null; useDarkFrame.value = false }
                             }
                         }
-                        reactive {
-                            val df = darkFramePath()
-                            when {
-                                df != null -> text("Dark frame: $df")
-                                else -> text("No dark frame selected. Capture a photo with the lens covered and select it here.")
+                        text {
+                            ::content {
+                                darkFramePath()?.let { "Dark frame: $it" }
+                                    ?: "No dark frame selected. Capture a photo with the lens covered and select it here."
                             }
                         }
                     }
@@ -143,13 +140,12 @@ class NightSightPage(val frames: List<String> = listOf()) : Page, FullscreenPage
                         slider { range(0.5f, 4.0f, 0.25f); value.bind(brightnessBoost) }
                     }
 
+                    shownWhen { nsAlgorithm() == NightSightAlgorithm.AVERAGE }.row {
+                        text("Star Trail Mode")
+                        switch { checked bind starTrail }
+                    }
                     reactive {
-                        val algo = nsAlgorithm()
-                        shownWhen { algo == NightSightAlgorithm.AVERAGE }.row {
-                            text("Star Trail Mode")
-                            switch { checked bind starTrail }
-                        }
-                        if (algo != NightSightAlgorithm.AVERAGE) starTrail.value = false
+                        if (nsAlgorithm() != NightSightAlgorithm.AVERAGE) starTrail.value = false
                     }
                 }
 
@@ -161,11 +157,11 @@ class NightSightPage(val frames: List<String> = listOf()) : Page, FullscreenPage
                             val prev = previewPath()
                             when {
                                 full != null -> {
-                                    source = ImageRemote(if (full.startsWith("/")) "file://$full" else full)
+                                    source = localImage(full)
                                     visible = true; opacity = 1.0
                                 }
                                 prev != null -> {
-                                    source = ImageRemote(if (prev.startsWith("/")) "file://$prev" else prev)
+                                    source = localImage(prev)
                                     visible = true; opacity = 0.7
                                 }
                                 else -> visible = false
@@ -173,19 +169,28 @@ class NightSightPage(val frames: List<String> = listOf()) : Page, FullscreenPage
                         }
                     }
 
-                    shownWhen { isProcessing() && previewPath() == null }.frame {
+                    shownWhen {
+                        (isProcessing() || previewProcessing()) && previewPath() == null
+                    }.frame {
                         atBottomCenter.activityIndicator()
                     }
 
                     shownWhen {
-                        !isProcessing() && previewPath() == null && resultPath() == null
+                        !isProcessing() && !previewProcessing() && previewPath() == null && resultPath() == null
                     }.frame {
                         centered.text("Adjust settings for preview")
                     }
 
-                    shownWhen { isProcessing() && previewPath() != null }.frame {
+                    shownWhen {
+                        (isProcessing() || previewProcessing()) && previewPath() != null
+                    }.frame {
                         atCenterEnd.padded.text("Updating...")
                     }
+                }
+
+                // ── Error ────────────────────────────────────────────────
+                shownWhen { error() != null }.frame {
+                    centered.card.padded.text { ::content { error() ?: "" } }
                 }
 
                 // ── Save Success ──────────────────────────────────────────
@@ -208,10 +213,14 @@ class NightSightPage(val frames: List<String> = listOf()) : Page, FullscreenPage
                 luckyFraction()
                 starTrail()
                 brightnessBoost()
+                useDarkFrame()
+                darkFramePath()
 
+                // A settings change invalidates the saved full-size result shown above.
+                resultPath.value = null
                 previewJob?.cancel()
                 previewJob = launch {
-                    delay(600)
+                    delay(PREVIEW_DEBOUNCE_MS)
                     processInternal(fullSize = false)
                 }
             }
@@ -219,9 +228,15 @@ class NightSightPage(val frames: List<String> = listOf()) : Page, FullscreenPage
     }
 
     private suspend fun processInternal(fullSize: Boolean) {
-        if (isProcessing.value) return
-        isProcessing.value = true
-        if (fullSize) saveSuccess.value = false
+        val active = if (fullSize) isProcessing else previewProcessing
+        if (active.value) return
+        active.value = true
+        error.value = null
+        if (fullSize) {
+            saveSuccess.value = false
+            // A full-size run takes precedence over an in-flight preview.
+            previewJob?.cancel()
+        }
 
         try {
             val result = processNightSight(
@@ -237,13 +252,17 @@ class NightSightPage(val frames: List<String> = listOf()) : Page, FullscreenPage
             if (fullSize) {
                 resultPath.value = result
                 if (result != null) saveSuccess.value = true
+                else error.value = "Processing failed — no result produced"
             } else {
                 previewPath.value = result
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             e.printStackTrace()
+            error.value = e.message ?: "Processing failed"
         } finally {
-            isProcessing.value = false
+            active.value = false
         }
     }
 }

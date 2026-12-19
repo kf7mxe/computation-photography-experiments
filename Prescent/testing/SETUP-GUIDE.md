@@ -17,7 +17,7 @@ When changing ports, update ALL of these locations:
    }
    ```
 
-2. **`apps/vite.config.mjs`** - Vite proxy target
+2. **`apps/vite/vite.config.mjs`** - Vite proxy target
    ```javascript
    proxy: {
      '/api': {
@@ -38,14 +38,14 @@ When changing ports, update ALL of these locations:
    if lsof -i :8081 > /dev/null 2>&1; then  # <-- CHANGE THIS
    ```
 
-5. **`testing/api.sh`** - API base URL
+5. **API base URL** - call the backend directly
    ```bash
    BASE_URL="http://localhost:8081"  # <-- CHANGE THIS
    ```
 
 ### Frontend Port (default: 8941)
 
-1. **`apps/vite.config.mjs`** - Vite server port
+1. **`apps/vite/vite.config.mjs`** - Vite server port
    ```javascript
    server: {
      host: true,
@@ -144,7 +144,6 @@ testing/
 ├── start-backend.sh        # Start backend server
 ├── start-frontend.sh       # Start Vite frontend
 ├── stop-all.sh             # Stop all servers
-├── api.sh                  # Make API calls (optional)
 ├── prepare-browser-test.sh # All-in-one setup script
 ├── README.md               # Project-specific notes
 └── SETUP-GUIDE.md          # This file
@@ -156,7 +155,7 @@ testing/
 - [ ] Create `testing/.gitignore` with: `.admin-token`, `.backend.log`, `.frontend.log`, `.browser-inject.js`, `.frontend-url`, `.backend-url`, `local/`
 - [ ] Copy and adapt `settings.testing.json` from project's `settings.json`
 - [ ] Update `settings.testing.json` with test port and `"debug": true`
-- [ ] Update `apps/vite.config.mjs` proxy target to test backend port
+- [ ] Update `apps/vite/vite.config.mjs` proxy target to test backend port
 - [ ] Copy and adapt shell scripts, updating port numbers
 - [ ] Add debug admin token startup task to server if not present
 - [ ] Verify server main class in `server/build.gradle.kts`

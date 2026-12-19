@@ -8,23 +8,17 @@ import com.lightningkite.kiteui.views.centered
 import com.lightningkite.kiteui.views.direct.*
 import com.lightningkite.kiteui.views.direct.activityIndicator
 import com.kf7mxe.prescent.FullscreenPage
-import com.kf7mxe.prescent.sdk.currentSession
-import com.lightningkite.reactive.context.await
 import com.lightningkite.reactive.core.Constant
 import com.lightningkite.reactive.core.Reactive
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Routable("/")
 class LandingPage : Page, FullscreenPage {
     override val title: Reactive<String> get() = Constant("Loading")
     override fun ElementWriter.CanAddTheme.render() {
+        // Camera-first entry: the login gate stays disabled until the backend auth lands.
         launch {
-//            if (currentSession.await() != null) {
-                context.pageNavigator.reset(CameraPage())
-//            } else {
-//                context.pageNavigator.reset(LoginPage())
-//            }
+            context.pageNavigator.reset(CameraPage())
         }
         frame {
             centered.activityIndicator()

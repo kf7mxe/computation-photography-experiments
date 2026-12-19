@@ -16,3 +16,6 @@ val smartNRStore = PersistentProperty("settings_smartNR", "false")
 val contrastSharpeningStore = PersistentProperty("settings_contrastSharpening", "false")
 val jointDenoiseStore = PersistentProperty("settings_jointDenoise", "false")
 val dehazeStore = PersistentProperty("settings_dehaze", "false")
+
+// Claude: off by default; it only helps rooms shot with the phone drifting, and can bend blank walls
+val sphereParallaxStore = PersistentProperty("settings_sphereParallax", false)

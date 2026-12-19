@@ -17,13 +17,17 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+private const val OPTIMIZER = "Focus Bracketing Optimizer"
+
 class FocusStackPage(val frames: List<String> = listOf()) : Page, FullscreenPage {
     override val title: Reactive<String> get() = Constant("Focus Stack")
 
     val isProcessing = Signal(false)
+    val previewProcessing = Signal(false)
     val previewPath = Signal<String?>(null)
     val resultPath = Signal<String?>(null)
     val saveSuccess = Signal(false)
+    val error = Signal<String?>(null)
 
     val algorithm = Signal("Multi-Scale Pyramid")
     val alignmentMethod = Signal("MTB")
@@ -34,6 +38,7 @@ class FocusStackPage(val frames: List<String> = listOf()) : Page, FullscreenPage
     val aperture = Signal(2.8f)
     val focusDistanceMeters = Signal(1.0f)
     val pyramidLevels = Signal(4.0f)
+    val hdrFramesPerFocus = Signal(3.0f)
 
     private val algorithms = listOf(
         "Multi-Scale Pyramid",
@@ -42,7 +47,7 @@ class FocusStackPage(val frames: List<String> = listOf()) : Page, FullscreenPage
         "Exposure Balanced",
         "Feature Align",
         "HDR Hybrid",
-        "Focus Bracketing Optimizer"
+        OPTIMIZER
     )
 
     private var previewJob: Job? = null
@@ -67,7 +72,7 @@ class FocusStackPage(val frames: List<String> = listOf()) : Page, FullscreenPage
                 padded.scrolling.row {
                     frames.forEach { path ->
                         sizedBox(SizeConstraints(width = 4.rem, height = 4.rem)).image {
-                            source = ImageRemote(if (path.startsWith("/")) "file://$path" else path)
+                            source = localImage(path)
                         }
                     }
                 }
@@ -103,8 +108,14 @@ class FocusStackPage(val frames: List<String> = listOf()) : Page, FullscreenPage
                         subtext("0 = near, 1 = far. Tap to refocus on a region.")
                     }
 
+                    shownWhen { algorithm() == "HDR Hybrid" }.col {
+                        text { ::content { "Frames per focus position: ${hdrFramesPerFocus().toInt()}" } }
+                        slider { range(2.0f, 5.0f, 1.0f); value.bind(hdrFramesPerFocus) }
+                        subtext("Capture order must group each focus position's exposures together.")
+                    }
+
                     // Lens specs for optimizer
-                    shownWhen { algorithm() == "Focus Bracketing Optimizer" }.col {
+                    shownWhen { algorithm() == OPTIMIZER }.col {
                         col {
                             text { ::content { "Focal Length: ${focalLength().fmt()}mm" } }
                             slider { max = 200.0f; min = 10.0f; step = 5.0f; value.bind(focalLength) }
@@ -117,6 +128,15 @@ class FocusStackPage(val frames: List<String> = listOf()) : Page, FullscreenPage
                             text { ::content { "Focus Distance: ${focusDistanceMeters().fmt()}m" } }
                             slider { max = 50.0f; min = 0.1f; step = 0.1f; value.bind(focusDistanceMeters) }
                         }
+                        text {
+                            ::content {
+                                val plan = planFocusBracket(focalLength(), aperture(), focusDistanceMeters())
+                                val far = if (plan.farMeters.isInfinite()) "infinity" else "${plan.farMeters.toFloat().fmt()}m"
+                                "Hyperfocal ${plan.hyperfocalMeters.toFloat().fmt()}m. In focus from ${plan.nearMeters.toFloat().fmt()}m to $far. " +
+                                    "Frames to cover this focus point out to infinity: ${plan.framesToInfinity}."
+                            }
+                        }
+                        subtext("Assumes a phone-size sensor (circle of confusion 0.005mm).")
                     }
                 }
 
@@ -150,11 +170,11 @@ class FocusStackPage(val frames: List<String> = listOf()) : Page, FullscreenPage
                             val prev = previewPath()
                             when {
                                 full != null -> {
-                                    source = ImageRemote(if (full.startsWith("/")) "file://$full" else full)
+                                    source = localImage(full)
                                     visible = true; opacity = 1.0
                                 }
                                 prev != null -> {
-                                    source = ImageRemote(if (prev.startsWith("/")) "file://$prev" else prev)
+                                    source = localImage(prev)
                                     visible = true; opacity = 0.7
                                 }
                                 else -> visible = false
@@ -162,19 +182,28 @@ class FocusStackPage(val frames: List<String> = listOf()) : Page, FullscreenPage
                         }
                     }
 
-                    shownWhen { isProcessing() && previewPath() == null }.frame {
+                    shownWhen {
+                        (isProcessing() || previewProcessing()) && previewPath() == null
+                    }.frame {
                         atBottomCenter.activityIndicator()
                     }
 
                     shownWhen {
-                        !isProcessing() && previewPath() == null && resultPath() == null
+                        !isProcessing() && !previewProcessing() && previewPath() == null && resultPath() == null
                     }.frame {
                         centered.text("Press \"Process\" to blend frames")
                     }
 
-                    shownWhen { isProcessing() && previewPath() != null }.frame {
+                    shownWhen {
+                        (isProcessing() || previewProcessing()) && previewPath() != null
+                    }.frame {
                         atCenterEnd.padded.text("Updating...")
                     }
+                }
+
+                // ── Error ────────────────────────────────────────────────
+                shownWhen { error() != null }.frame {
+                    centered.card.padded.text { ::content { error() ?: "" } }
                 }
 
                 // ── Save Success ──────────────────────────────────────────
@@ -185,7 +214,7 @@ class FocusStackPage(val frames: List<String> = listOf()) : Page, FullscreenPage
                 // ── Process Button ────────────────────────────────────────
                 padded.important.button {
                     text { ::content { if (isProcessing()) "Processing..." else "Process Full Image" } }
-                    ::enabled { !isProcessing() }
+                    ::enabled { !isProcessing() && algorithm() != OPTIMIZER }
                     onClick { processInternal(fullSize = true) }
                 }
             }
@@ -198,9 +227,17 @@ class FocusStackPage(val frames: List<String> = listOf()) : Page, FullscreenPage
                 exposureBalance()
                 showDepthMap()
                 refocusDepth()
+                focalLength()
+                aperture()
+                focusDistanceMeters()
+                pyramidLevels()
+                hdrFramesPerFocus()
+
+                // A settings change invalidates the saved full-size result shown above.
+                resultPath.value = null
                 previewJob?.cancel()
                 previewJob = launch {
-                    delay(800)
+                    delay(PREVIEW_DEBOUNCE_MS)
                     processInternal(fullSize = false)
                 }
             }
@@ -208,9 +245,16 @@ class FocusStackPage(val frames: List<String> = listOf()) : Page, FullscreenPage
     }
 
     private suspend fun processInternal(fullSize: Boolean) {
-        if (isProcessing.value) return
-        isProcessing.value = true
-        if (fullSize) saveSuccess.value = false
+        if (algorithm.value == OPTIMIZER) return
+        val active = if (fullSize) isProcessing else previewProcessing
+        if (active.value) return
+        active.value = true
+        error.value = null
+        if (fullSize) {
+            saveSuccess.value = false
+            // A full-size run takes precedence over an in-flight preview.
+            previewJob?.cancel()
+        }
 
         try {
             val result = processFocusStack(
@@ -221,22 +265,23 @@ class FocusStackPage(val frames: List<String> = listOf()) : Page, FullscreenPage
                 exposureBalance = exposureBalance.value,
                 showDepthMap = showDepthMap.value,
                 refocusDepth = refocusDepth.value,
-                focalLength = focalLength.value,
-                aperture = aperture.value,
-                focusDistanceMeters = focusDistanceMeters.value,
-                hdrHybridFramesPerFocus = 0,
+                hdrHybridFramesPerFocus = hdrFramesPerFocus.value.toInt(),
                 pyramidLevels = pyramidLevels.value.toInt()
             )
             if (fullSize) {
                 resultPath.value = result
                 if (result != null) saveSuccess.value = true
+                else error.value = "Processing failed — no result produced"
             } else {
                 previewPath.value = result
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             e.printStackTrace()
+            error.value = e.message ?: "Processing failed"
         } finally {
-            isProcessing.value = false
+            active.value = false
         }
     }
 }

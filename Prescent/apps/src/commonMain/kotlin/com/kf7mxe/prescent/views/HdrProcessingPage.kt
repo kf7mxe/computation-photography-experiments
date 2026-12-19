@@ -19,7 +19,6 @@ import com.lightningkite.kiteui.views.*
 import com.lightningkite.kiteui.views.direct.*
 import com.lightningkite.reactive.context.invoke
 import com.lightningkite.reactive.context.reactive
-import com.lightningkite.reactive.context.await
 import com.lightningkite.reactive.core.Constant
 import com.lightningkite.reactive.core.Reactive
 import com.lightningkite.reactive.core.Signal
@@ -31,7 +30,6 @@ import kotlinx.coroutines.launch
 
 @Routable("/hdr-processing")
 class HdrProcessingPage(val images: List<String> = listOf()) : Page, FullscreenPage {
-    init { println("HdrProcessingPage created with ${images.size} images: $images") }
     override val title: Reactive<String> get() = Constant("HDR Processing")
 
     val alignmentOption = Signal("MTB")
@@ -110,6 +108,7 @@ class HdrProcessingPage(val images: List<String> = listOf()) : Page, FullscreenP
     val resultImagePath = Signal<String?>(null)
     val previewImagePath = Signal<String?>(null)
     val saveSuccess = Signal(false)
+    val error = Signal<String?>(null)
 
     private var previewJob: Job? = null
     private val mountTrigger = Signal(0)
@@ -144,7 +143,8 @@ class HdrProcessingPage(val images: List<String> = listOf()) : Page, FullscreenP
                 enableContrastSharpening.value = contrastSharpeningStore().toBoolean()
                 enableJointDenoise.value = jointDenoiseStore().toBoolean()
                 enableDehaze.value = dehazeStore().toBoolean()
-                delay(200)
+                // Signals the persistence reactive below that restoring is done; it must not
+                // write to the stores before this point or it would clobber saved settings.
                 mountTrigger.value = 1
             }
 
@@ -155,9 +155,7 @@ class HdrProcessingPage(val images: List<String> = listOf()) : Page, FullscreenP
                     images.forEach { path ->
                         // Use the raw path as-is; content:// URIs are fine here
                         sizedBox(SizeConstraints(width = 5.rem, height = 5.rem)).image {
-                            source = ImageRemote(
-                                if (path.startsWith("/")) "file://$path" else path
-                            )
+                            source = localImage(path)
                         }
                     }
                 }
@@ -494,7 +492,7 @@ class HdrProcessingPage(val images: List<String> = listOf()) : Page, FullscreenP
                         }
                     }
                     col {
-                        text { ::content { "Super Resolution: ${if (superResolutionScale() < 1.5f) "Off" else "${superResolutionScale().toInt()}x"}" } }
+                        text { ::content { "Upscale: ${if (superResolutionScale() < 1.5f) "Off" else "${superResolutionScale().toInt()}x"}" } }
                         slider { range(0.0f, 4.0f, 1.0f); value.bind(superResolutionScale) }
                         subtext("0 = off, 2-4 = upscale factor. 2x recommended for best quality.")
                     }
@@ -577,12 +575,12 @@ class HdrProcessingPage(val images: List<String> = listOf()) : Page, FullscreenP
                             val prev = previewImagePath()
                             when {
                                 full != null -> {
-                                    source = ImageRemote(if (full.startsWith("/")) "file://$full" else full)
+                                    source = localImage(full)
                                     visible = true
                                     opacity = 1.0
                                 }
                                 prev != null -> {
-                                    source = ImageRemote(if (prev.startsWith("/")) "file://$prev" else prev)
+                                    source = localImage(prev)
                                     visible = true
                                     opacity = 0.7
                                 }
@@ -613,6 +611,11 @@ class HdrProcessingPage(val images: List<String> = listOf()) : Page, FullscreenP
                     centered.card.padded.text("✓ Saved to gallery!")
                 }
 
+                // ── Error Banner ─────────────────────────────────────────
+                shownWhen { error() != null }.frame {
+                    centered.card.padded.text { ::content { error() ?: "" } }
+                }
+
                 // ── Process Button ────────────────────────────────────────
                 padded.important.button {
                     text { ::content { if (processing()) "Processing…" else "Process & Save Full Image" } }
@@ -622,6 +625,10 @@ class HdrProcessingPage(val images: List<String> = listOf()) : Page, FullscreenP
             }
 
             reactive {
+                // Wait for load{} to restore saved values before persisting anything;
+                // writing earlier would clobber them with defaults.
+                if (mountTrigger() == 0) return@reactive
+
                 smartFrameSelection()
                 enableHotPixelFix()
                 enableCACorrection()
@@ -688,9 +695,11 @@ class HdrProcessingPage(val images: List<String> = listOf()) : Page, FullscreenP
                 artisticBokehRadius()
                 mountTrigger()
 
+                // A settings change invalidates the saved full-size result shown above.
+                resultImagePath.value = null
                 previewJob?.cancel()
                 previewJob = launch {
-                    delay(600)
+                    delay(PREVIEW_DEBOUNCE_MS)
                     processHdrInternal(fullSize = false)
                 }
             }
@@ -707,15 +716,15 @@ class HdrProcessingPage(val images: List<String> = listOf()) : Page, FullscreenP
             previewGuard = true
             previewProcessing.value = true
         }
+        error.value = null
 
         try {
-            val result = processHdr(
-                images,
-                tonemapAlgorithm.value,
-                alignmentOption.value,
-                contrastWeight.value,
-                saturationWeight.value,
-                exposureWeight.value,
+            val hdrSettings = HdrSettings(
+                algorithm = tonemapAlgorithm.value,
+                alignment = alignmentOption.value,
+                contrastWeight = contrastWeight.value,
+                saturationWeight = saturationWeight.value,
+                exposureWeight = exposureWeight.value,
                 gamma = gamma.value,
                 intensity = intensity.value,
                 lightAdaptation = lightAdaptation.value,
@@ -730,7 +739,6 @@ class HdrProcessingPage(val images: List<String> = listOf()) : Page, FullscreenP
                 icam06ChromaticAdaptation = icam06ChromaticAdaptation.value,
                 icam06LocalAdaptation = icam06LocalAdaptation.value,
                 surrealAmount = surrealAmount.value,
-                maxSize = if (fullSize) 0 else 1024,
                 pyramidNoiseStrength = pyramidNoiseStrength.value,
                 enableHotPixelFix = enableHotPixelFix.value,
                 enableCACorrection = enableCACorrection.value,
@@ -757,14 +765,23 @@ class HdrProcessingPage(val images: List<String> = listOf()) : Page, FullscreenP
                 artisticMiniatureBlurHeight = artisticMiniatureBlurHeight.value,
                 artisticBokehRadius = artisticBokehRadius.value.toInt()
             )
+            val result = processHdr(
+                images,
+                hdrSettings,
+                maxSize = if (fullSize) 0 else 1024,
+            )
             if (fullSize) {
                 resultImagePath.value = result
                 if (result != null) saveSuccess.value = true
+                else error.value = "Processing failed — no result produced"
             } else {
                 previewImagePath.value = result
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             e.printStackTrace()
+            error.value = e.message ?: "Processing failed"
         } finally {
             if (fullSize) processing.value = false
             else { previewProcessing.value = false; previewGuard = false }

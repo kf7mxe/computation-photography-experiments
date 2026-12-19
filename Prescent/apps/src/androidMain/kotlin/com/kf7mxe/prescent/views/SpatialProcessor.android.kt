@@ -30,6 +30,10 @@ actual suspend fun processSpatial(
 
     if (images.size < 2) return@withContext null
 
+    // Claude: every Mat created below is released in finally, whatever path is taken
+    val live = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Mat, Boolean>())
+    fun track(m: Mat): Mat = m.also { live.add(it) }
+
     try {
         fun loadMat(path: String): Mat? {
             val opts = BitmapFactory.Options()
@@ -53,6 +57,8 @@ actual suspend fun processSpatial(
             Log.e("Spatial", "Failed to load images")
             return@withContext null
         }
+        left = track(left)
+        right = track(right)
 
         // Apply rotation before any processing — Core.rotate for exact 90/180/270
         if (rotation != 0) {
@@ -73,11 +79,11 @@ actual suspend fun processSpatial(
         val commonH = minOf(left.rows(), right.rows())
         if (left.cols() != commonW || left.rows() != commonH) {
             val resized = Mat(); Imgproc.resize(left, resized, Size(commonW.toDouble(), commonH.toDouble()))
-            left.release(); left = resized
+            left.release(); left = track(resized)
         }
         if (right.cols() != commonW || right.rows() != commonH) {
             val resized = Mat(); Imgproc.resize(right, resized, Size(commonW.toDouble(), commonH.toDouble()))
-            right.release(); right = resized
+            right.release(); right = track(resized)
         }
         val leftResized = left; val rightResized = right
 
@@ -90,36 +96,45 @@ actual suspend fun processSpatial(
             val orb = ORB.create(2000)
             val kpL = MatOfKeyPoint(); val kpR = MatOfKeyPoint()
             val descL = Mat(); val descR = Mat()
-            orb.detectAndCompute(leftResized, Mat(), kpL, descL)
-            orb.detectAndCompute(rightResized, Mat(), kpR, descR)
+            try {
+                orb.detectAndCompute(leftResized, Mat(), kpL, descL)
+                orb.detectAndCompute(rightResized, Mat(), kpR, descR)
 
-            if (descL.rows() >= 8 && descR.rows() >= 8) {
-                val matcher = DescriptorMatcher.create(DescriptorMatcher.BRUTEFORCE_HAMMING)
-                val matches = MatOfDMatch()
-                matcher.match(descL, descR, matches)
-                val matchList = matches.toList()
-                val goodMatches = matchList.sortedBy { it.distance }.take(300.coerceAtMost(matchList.size))
+                if (descL.rows() >= 8 && descR.rows() >= 8) {
+                    val matcher = DescriptorMatcher.create(DescriptorMatcher.BRUTEFORCE_HAMMING)
+                    val matches = MatOfDMatch()
+                    val srcPts = MatOfPoint2f()
+                    val dstPts = MatOfPoint2f()
+                    try {
+                        matcher.match(descL, descR, matches)
+                        val matchList = matches.toList()
+                        val goodMatches = matchList.sortedBy { it.distance }.take(300.coerceAtMost(matchList.size))
 
-                val srcPts = MatOfPoint2f()
-                val dstPts = MatOfPoint2f()
-                val srcArr = goodMatches.map { kpL.toList()[it.queryIdx].pt }.toTypedArray()
-                val dstArr = goodMatches.map { kpR.toList()[it.trainIdx].pt }.toTypedArray()
-                srcPts.fromArray(*srcArr); dstPts.fromArray(*dstArr)
+                        // Claude: toList() is hoisted — calling it inside the map would be O(n²)
+                        val kpLList = kpL.toList(); val kpRList = kpR.toList()
+                        val srcArr = goodMatches.map { kpLList[it.queryIdx].pt }.toTypedArray()
+                        val dstArr = goodMatches.map { kpRList[it.trainIdx].pt }.toTypedArray()
+                        srcPts.fromArray(*srcArr); dstPts.fromArray(*dstArr)
 
-                val inlierMask = Mat()
-                val H = Calib3d.findHomography(srcPts, dstPts, Calib3d.RANSAC, 5.0, inlierMask)
-                inlierMask.release()
-
-                if (H != null) {
-                    val Hinv = H.inv()
-                    rectLeft = Mat(); leftResized.copyTo(rectLeft)
-                    rectRight = Mat()
-                    Imgproc.warpPerspective(rightResized, rectRight, Hinv, Size(commonW.toDouble(), commonH.toDouble()))
-                    H.release(); Hinv.release()
-                    usedHomography = true
+                        val inlierMask = Mat()
+                        try {
+                            val H = Calib3d.findHomography(srcPts, dstPts, Calib3d.RANSAC, 5.0, inlierMask)
+                            if (H != null) {
+                                val Hinv = H.inv()
+                                rectLeft = track(Mat()); leftResized.copyTo(rectLeft)
+                                rectRight = track(Mat())
+                                Imgproc.warpPerspective(rightResized, rectRight, Hinv, Size(commonW.toDouble(), commonH.toDouble()))
+                                H.release(); Hinv.release()
+                                usedHomography = true
+                            }
+                        } finally {
+                            inlierMask.release()
+                        }
+                    } finally {
+                        matches.release(); srcPts.release(); dstPts.release()
+                    }
                 }
-                kpL.release(); kpR.release(); descL.release(); descR.release(); matches.release()
-            } else {
+            } finally {
                 kpL.release(); kpR.release(); descL.release(); descR.release()
             }
         } catch (e: Exception) {
@@ -142,7 +157,7 @@ actual suspend fun processSpatial(
                 sgbm.compute(grayL, grayR, disparity)
                 val dispNorm = Mat()
                 Core.normalize(disparity, dispNorm, 0.0, 255.0, Core.NORM_MINMAX, CvType.CV_8U)
-                val dc = Mat()
+                val dc = track(Mat())
                 Imgproc.applyColorMap(dispNorm, dc, Imgproc.COLORMAP_JET)
                 grayL.release(); grayR.release(); disparity.release(); dispNorm.release()
                 dc
@@ -153,7 +168,7 @@ actual suspend fun processSpatial(
         } else null
 
         // ── Side-by-side composite (uses ORIGINAL unaligned images) ──────
-        val sbs = Mat(Size(fw.toDouble() * 2, fh.toDouble()), leftResized.type())
+        val sbs = track(Mat(Size(fw.toDouble() * 2, fh.toDouble()), leftResized.type()))
         val leftRoi = sbs.submat(0, fh, 0, fw); leftResized.copyTo(leftRoi)
         val rightRoi = sbs.submat(0, fh, fw, fw * 2); rightResized.copyTo(rightRoi)
 
@@ -161,7 +176,7 @@ actual suspend fun processSpatial(
         val anaglyph = try {
             val chL = mutableListOf<Mat>(); Core.split(leftResized, chL)
             val chR = mutableListOf<Mat>(); Core.split(rightResized, chR)
-            val a = Mat()
+            val a = track(Mat())
             Core.merge(listOf(chL[0], chR[1], chR[2]), a)
             chL.forEach { it.release() }; chR.forEach { it.release() }
             a
@@ -180,17 +195,23 @@ actual suspend fun processSpatial(
         val cacheDir = context.cacheDir
 
         val sbsFile = File(cacheDir, "spatial_sbs_$timestamp.jpg")
-        FileOutputStream(sbsFile).use { matToBitmap(sbs).compress(Bitmap.CompressFormat.JPEG, 90, it) }
+        val sbsJpg = matToBitmap(sbs)
+        FileOutputStream(sbsFile).use { sbsJpg.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+        sbsJpg.recycle()
 
         val depthFile = if (depthColor != null) {
             File(cacheDir, "spatial_depth_$timestamp.jpg").also { f ->
-                FileOutputStream(f).use { matToBitmap(depthColor).compress(Bitmap.CompressFormat.JPEG, 90, it) }
+                val depthJpg = matToBitmap(depthColor)
+                FileOutputStream(f).use { depthJpg.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+                depthJpg.recycle()
             }
         } else null
 
         val anaglyphFile = if (anaglyph != null) {
             File(cacheDir, "spatial_anaglyph_$timestamp.jpg").also { f ->
-                FileOutputStream(f).use { matToBitmap(anaglyph).compress(Bitmap.CompressFormat.JPEG, 90, it) }
+                val anaglyphJpg = matToBitmap(anaglyph)
+                FileOutputStream(f).use { anaglyphJpg.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+                anaglyphJpg.recycle()
             }
         } else null
 
@@ -234,5 +255,10 @@ actual suspend fun processSpatial(
     } catch (e: Exception) {
         Log.e("Spatial", "Processing failed", e)
         null
+    } finally {
+        // Claude: releases on the file-IO failure path too — double release is a no-op
+        for (m in live) {
+            try { m.release() } catch (_: Exception) {}
+        }
     }
 }

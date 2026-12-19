@@ -14,7 +14,7 @@ TOKEN_FILE="testing/.admin-token"
 SETTINGS_FILE="$(pwd)/testing/settings.testing.json"
 
 # Check if server is already running
-if curl -s "http://localhost:$PORT/meta/health" > /dev/null 2>&1; then
+if curl -sf "http://localhost:$PORT/meta/health" > /dev/null 2>&1; then
     echo "Backend server already running on port $PORT"
     if [[ -f "$TOKEN_FILE" ]]; then
         echo "Admin token available in $TOKEN_FILE"
@@ -46,16 +46,16 @@ echo "Waiting for server to start (PID: $SERVER_PID)..."
 
 # Wait for server to be ready (max 90 seconds - first build can take a while)
 for i in {1..90}; do
-    if curl -s "http://localhost:$PORT/meta/health" > /dev/null 2>&1; then
+    if curl -sf "http://localhost:$PORT/meta/health" > /dev/null 2>&1; then
         echo "Backend server started successfully on http://localhost:$PORT"
 
         # Extract admin token from log
         sleep 1  # Give it a moment to flush logs
         if grep -q "Admin token:" "$LOG_FILE"; then
-            TOKEN=$(grep "Admin token:" "$LOG_FILE" | sed "s/.*Admin token: '\\([^']*\\)'.*/\\1/")
+            TOKEN=$(grep -m1 "Admin token:" "$LOG_FILE" | sed "s/.*Admin token: '\\([^']*\\)'.*/\\1/")
             echo "$TOKEN" > "$TOKEN_FILE"
+            chmod 600 "$TOKEN_FILE"
             echo "Admin token saved to $TOKEN_FILE"
-            echo "Token: $TOKEN"
         else
             echo "WARNING: No admin token found in logs (debug mode may need to be enabled)"
             echo "See: testing/README.md for instructions"

@@ -23,7 +23,7 @@ project/
 2. Create server endpoints in `server/src/main/kotlin/.../data/*Endpoints.kt`
 3. **Regenerate SDK**: `./gradlew :server:generateSdk`
 4. Implement UI screens in `apps/src/commonMain/kotlin/.../`
-5. Test: Server (`./gradlew :server:serve`) + Frontend (`./gradlew :apps:jsBrowserDevelopmentRun`)
+5. Test: Server (`./gradlew :server:serve`) + Frontend (`./gradlew :apps:jsViteDev`)
 
 ## KiteUI Reactive Programming Model
 
@@ -1562,7 +1562,7 @@ shownWhen { condition }.view
 ./gradlew :server:test           # Run tests
 
 # Frontend
-./gradlew :apps:jsBrowserDevelopmentRun  # Web dev server
+./gradlew :apps:jsViteDev  # Web dev server
 ./gradlew :apps:viteBuild                # Production build
 ./gradlew :apps:installDebug             # Android
 

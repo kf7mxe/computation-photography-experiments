@@ -6,7 +6,6 @@ import com.kf7mxe.prescent.bracketCountStore
 import com.kf7mxe.prescent.evOffsetStore
 import com.kf7mxe.prescent.algorithmStore
 import com.kf7mxe.prescent.alignmentStore
-import com.kf7mxe.prescent.utils.fmt
 import com.lightningkite.kiteui.*
 import com.lightningkite.kiteui.models.*
 import com.lightningkite.kiteui.navigation.Page

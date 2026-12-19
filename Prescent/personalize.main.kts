@@ -344,11 +344,11 @@ fun personalize(
 ) =
     personalize(Config(appName, packageName, rootUsers, appStoreTesterEmail))
 
-// Example usage:
-
-personalize(
-    appName = "My Awesome App",
-    packageName = "com.mycompany.myapp",
-    rootUsers = setOf("admin@mycompany.com"),
-    appStoreTesterEmail = "appstoretester@mycompany.com"
-)
+// Example usage — kept commented so running the script can't rename the repo by accident:
+//
+//personalize(
+//    appName = "My Awesome App",
+//    packageName = "com.mycompany.myapp",
+//    rootUsers = setOf("admin@mycompany.com"),
+//    appStoreTesterEmail = "appstoretester@mycompany.com"
+//)

@@ -15,5 +15,6 @@ import platform.UIKit.UIViewController
 
 
 fun root(viewController: UIViewController, mainNav: PageNavigator, dialogNav: PageNavigator) {
+    GlobalNavigator.main = mainNav
     viewController.setup(appTheme) { app(mainNav, dialogNav) }
 }

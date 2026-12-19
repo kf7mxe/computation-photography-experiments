@@ -1,4 +1,3 @@
-// by Claude — Members management screen
 package com.kf7mxe.prescent
 
 import com.lightningkite.kiteui.Routable

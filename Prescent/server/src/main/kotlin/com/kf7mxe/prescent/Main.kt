@@ -42,7 +42,7 @@ fun engine(setup: KtorEngine.() -> Unit) {
 fun serve() = engine { start(Netty) }
 
 fun sdk() = engine {
-    val folder = KFile("apps/src/commonMain/kotlin/com.kf7mxe.prescent/sdk")
+    val folder = KFile("apps/src/commonMain/kotlin/com/kf7mxe/prescent/sdk")
     Utils.logger.info { "Generating FetcherSdk" }
     FetcherSdk("com.kf7mxe.prescent.sdk").write(folder)
     Utils.logger.info { "Generating CachingSdk" }

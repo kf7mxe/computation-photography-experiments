@@ -2,7 +2,7 @@
 # Start the Vite frontend dev server if not already running
 # Usage: ./testing/start-frontend.sh
 #
-# Uses port 8941 (configured in apps/vite.config.mjs)
+# Uses port 8941 (configured in apps/vite/vite.config.mjs)
 # Vite proxies /api requests to backend on port 8081
 
 set -e
@@ -11,8 +11,8 @@ cd "$(dirname "$0")/.."
 LOG_FILE="testing/.frontend.log"
 PORT=8941
 
-# Check if Vite is already running
-if curl -s "http://localhost:$PORT/" 2>/dev/null | grep -q -E "(vite|KiteUI|html)"; then
+# Check if our Vite dev server is already running (its HTML always injects /@vite/client)
+if curl -s "http://localhost:$PORT/" 2>/dev/null | grep -q "/@vite/client"; then
     echo "Frontend already running on http://localhost:$PORT"
     exit 0
 fi
@@ -39,7 +39,7 @@ echo "Waiting for Vite to start (PID: $VITE_PID)..."
 
 # Wait for Vite to be ready (max 120 seconds - first build takes a while)
 for i in {1..120}; do
-    if curl -s "http://localhost:$PORT/" 2>/dev/null | grep -q -E "(vite|html)"; then
+    if curl -s "http://localhost:$PORT/" 2>/dev/null | grep -q "/@vite/client"; then
         echo "Frontend started successfully on http://localhost:$PORT"
         echo ""
         echo "IMPORTANT: In the browser, select 'SameServer' API option for testing"

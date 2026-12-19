@@ -32,9 +32,6 @@ actual suspend fun processFocusStack(
     exposureBalance: Boolean,
     showDepthMap: Boolean,
     refocusDepth: Float,
-    focalLength: Float,
-    aperture: Float,
-    focusDistanceMeters: Float,
     hdrHybridFramesPerFocus: Int,
     pyramidLevels: Int
 ): String? = withContext(Dispatchers.IO) {
@@ -43,18 +40,6 @@ actual suspend fun processFocusStack(
     Log.d(TAG, "Stack: ${images.size} frames, algo=$algorithm, align=$alignmentMethod")
 
     if (images.size < 2) return@withContext null
-
-    if (algorithm == "Focus Bracketing Optimizer") {
-        val msg = focusBracketingOptimizer(
-            focalLength = focalLength,
-            aperture = aperture,
-            focusDistance = focusDistanceMeters,
-            frameCount = images.size,
-            stepsProvided = images.size
-        )
-        Log.d(TAG, msg)
-        return@withContext null
-    }
 
     // Decode
     val frameMats = mutableListOf<Mat>()
@@ -133,9 +118,10 @@ actual suspend fun processFocusStack(
             resultBitmap.recycle(); resultBitmap = null
             f.absolutePath
         } else {
-            saveToGallery(context, resultBitmap, "focusstack")
+            // saveToGallery writes a cache copy for display and returns its absolute path.
+            val galleryPath = saveToGallery(context, resultBitmap, "focusstack")
             resultBitmap.recycle(); resultBitmap = null
-            "$filename"
+            galleryPath
         }
         Log.d(TAG, "Complete: $savedPath")
         savedPath
@@ -177,7 +163,12 @@ private fun buildPyramid(img: Mat, levels: Int): PyramidStack {
 
 private fun multiScalePyramidStack(frames: List<Mat>, levels: Int): Mat {
     Log.d(TAG, "Multi-scale pyramid stack, $levels levels")
-    val grays = frames.map { m -> val g = Mat(); Imgproc.cvtColor(m, g, Imgproc.COLOR_RGB2GRAY); g }
+    // Claude: pyramids must be float; 8-bit subtract clips negative Laplacian values and mixes depths with the 32F masks below
+    val grays = frames.map { m ->
+        val g = Mat(); Imgproc.cvtColor(m, g, Imgproc.COLOR_RGB2GRAY)
+        g.convertTo(g, CvType.CV_32F, 1.0 / 255.0)
+        g
+    }
     val pyramids = grays.map { buildPyramid(it, levels) }
 
     // For each level, pick the sharpest Laplacian pixel across frames
@@ -364,7 +355,10 @@ private fun interactiveRefocus(frames: List<Mat>, focalDepth: Double): Mat {
 
 private fun exposureBalanceFrames(frames: MutableList<Mat>): MutableList<Mat> {
     Log.d(TAG, "Exposure balancing ${frames.size} frames")
-    val means = frames.map { Core.mean(it).`val`[0] }
+    val means = frames.map { m ->
+        val gray = Mat(); Imgproc.cvtColor(m, gray, Imgproc.COLOR_RGB2GRAY)
+        Core.mean(gray).`val`[0].also { gray.release() }
+    }
     val targetMean = means.sorted()[means.size / 2] // median brightness
     val result = mutableListOf<Mat>()
     for ((i, m) in frames.withIndex()) {
@@ -397,9 +391,14 @@ private fun alignFocusFrames(frames: List<Mat>, method: String): List<Mat> {
     return try {
         aligner.process(frames, aligned)
         val valid = aligned.filter { !it.empty() }
-        if (valid.size == frames.size) aligned else frames.map { it.clone() }
+        if (valid.size == frames.size) aligned
+        else {
+            aligned.forEach { it.release() }
+            frames.map { it.clone() }
+        }
     } catch (e: Exception) {
         Log.e(TAG, "MTB failed", e)
+        aligned.forEach { it.release() }
         frames.map { it.clone() }
     }
 }
@@ -476,39 +475,6 @@ private fun hdrHybridFocusStack(frames: List<Mat>, framesPerFocus: Int): Mat {
     val stacked = multiScalePyramidStack(hdrFrames, 4)
     hdrFrames.forEach { it.release() }
     return stacked
-}
-
-// ═════════════════════════════════════════════════════════════════════════════
-// 7. Focus Bracketing Optimizer
-// ═════════════════════════════════════════════════════════════════════════════
-
-private fun focusBracketingOptimizer(
-    focalLength: Float,
-    aperture: Float,
-    focusDistance: Float,
-    frameCount: Int,
-    stepsProvided: Int
-): String {
-    // Circle of confusion: typical for APS-C ~0.02mm, FF ~0.03mm
-    val coc = 0.02 // mm (APS-C)
-    val fl = focalLength // mm
-    val fStop = aperture
-    val hyperfocal = (fl * fl) / (fStop * coc) / 1000.0 // meters
-    val nearLimit = (hyperfocal * focusDistance) / (hyperfocal + (focusDistance - fl / 1000.0))
-    val farLimit = (hyperfocal * focusDistance) / (hyperfocal - (focusDistance - fl / 1000.0)).coerceAtLeast(1e-6)
-
-    val recommendedSteps = if (hyperfocal.isFinite() && hyperfocal > 0) {
-        ceil((farLimit - nearLimit) / (hyperfocal * 0.3)).toInt().coerceIn(2, 40)
-    } else 10
-
-    val msg = buildString {
-        append("Bracketing optimizer: ")
-        append("hyperfocal=${"%.2f".format(hyperfocal)}m, ")
-        append("near=${"%.2f".format(nearLimit)}m, far=${"%.2f".format(farLimit)}m, ")
-        append("recommended=$recommendedSteps steps")
-    }
-    Log.d(TAG, msg)
-    return msg
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

@@ -3,18 +3,13 @@ package com.kf7mxe.prescent.sdk
 import com.lightningkite.kiteui.Log
 import com.lightningkite.kiteui.exceptions.*
 import com.lightningkite.kiteui.reactive.PersistentProperty
-import com.lightningkite.kiteui.suppressConnectivityIssues
 import com.lightningkite.kiteui.views.*
 import com.lightningkite.kiteui.views.direct.*
 import com.lightningkite.lightningserver.LsErrorException
 import com.lightningkite.lightningserver.auth.accessToken
-import com.kf7mxe.prescent.FcmToken
-import com.kf7mxe.prescent.fcmToken
 import com.lightningkite.reactive.context.invoke
-import com.lightningkite.reactive.context.reactiveSuspending
 import com.lightningkite.reactive.core.*
 import kotlin.coroutines.cancellation.CancellationException
-import kotlinx.coroutines.launch
 
 
 val sessionToken = PersistentProperty<String?>("sessionToken", null)
@@ -23,7 +18,8 @@ val currentSession: Reactive<UserSession?> = rememberSuspending {
     val token = sessionToken() ?: return@rememberSuspending null
     val api = selectedApi().api
 
-    val authApi = api.withHeaderCalculator(api.userAuth.accessToken(token))
+    val accessToken = api.userAuth.accessToken(token)
+    val authApi = api.withMetadata { set("Authorization", accessToken()) }
     try {
         val self = authApi.userAuth.getSelf()
 
@@ -31,25 +27,19 @@ val currentSession: Reactive<UserSession?> = rememberSuspending {
             api = authApi,
             userId = self._id,
         )
-    } catch (e: Exception) {
-        tokenLog.warn("Session fetch failed", e)
+    } catch (e: LsErrorException) {
+        if (e.status == 401) {
+            // The server rejected the token: clear it so we stop retrying a dead session.
+            tokenLog.warn("Session rejected (${e.status}); clearing token", e)
+            sessionToken.value = null
+        } else {
+            tokenLog.warn("Session fetch failed (${e.status}); keeping token", e)
+        }
         null
-    }
-}.also { currentSession ->
-    AppScope.reactiveSuspending {
-        val s = currentSession() ?: run {
-            tokenLog.info("Deregstering token logged out")
-            deregisterToken()
-            return@reactiveSuspending
-        }
-        suppressConnectivityIssues {
-            tokenLog.info("Starting register")
-            fcmToken()?.takeIf { it.isNotEmpty() }?.let {
-                tokenLog.info("Registering token")
-                s.api.fcmToken.registerToken(FcmToken.ID(it))
-                tokenLog.info("Registered token")
-            }
-        }
+    } catch (e: Exception) {
+        // Connectivity problem, not an auth failure: keep the token so the session can recover.
+        tokenLog.warn("Session fetch failed (keeping token)", e)
+        null
     }
 }
 private val tokenLog = Log.tag("currentSession.token")
@@ -59,17 +49,9 @@ val currentSessionNotNull = remember {
     val result = currentSession()
     if (result == null) {
         currentSessionFailed.invokeAll()
-        launch { deregisterToken() }
         throw CancellationException("No session found")
     }
     result
-}
-
-suspend fun deregisterToken() {
-    val api: Api = selectedApi().api
-    suppressConnectivityIssues {
-        fcmToken()?.takeIf { it.isNotEmpty() }?.let { api.fcmToken.clearToken(FcmToken.ID(it)) }
-    }
 }
 
 fun ExceptionHandlersTree.installLoggedOutErrors() {

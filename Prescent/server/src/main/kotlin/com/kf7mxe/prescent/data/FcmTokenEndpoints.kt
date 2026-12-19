@@ -2,7 +2,6 @@ package com.kf7mxe.prescent.data
 
 import com.lightningkite.lightningserver.ForbiddenException
 import com.lightningkite.lightningserver.auth.id
-import com.lightningkite.lightningserver.auth.noAuth
 import com.lightningkite.lightningserver.auth.require
 import com.lightningkite.lightningserver.definition.builder.ServerBuilder
 import com.lightningkite.lightningserver.http.post
@@ -35,6 +34,9 @@ object FcmTokenEndpoints : ServerBuilder() {
         summary = "Register Token",
         auth = UserAuth.require(),
         implementation = { id: FcmToken.ID ->
+            // Claude: a token already registered to someone else must not be re-assigned by whoever knows its id
+            val existing = info.table().get(id)
+            if (existing != null && existing.user != auth.id) throw ForbiddenException("This token belongs to another user.")
             info.table().upsertOne(
                 condition { it._id eq id },
                 modification { it.user assign auth.id },
@@ -44,8 +46,12 @@ object FcmTokenEndpoints : ServerBuilder() {
     )
     val clearEndpoint = rest.detailPath.path("clear").post bind ApiHttpHandler(
         summary = "Clear Token",
-        auth = noAuth,
+        auth = UserAuth.require(),
         implementation = { _: Unit ->
+            val token = info.table().get(request.arg1)
+            if (token != null && token.user != auth.id && auth.userRole() < UserRole.Admin) {
+                throw ForbiddenException("You don't own this token.")
+            }
             info.table().deleteOneById(request.arg1)
         }
     )

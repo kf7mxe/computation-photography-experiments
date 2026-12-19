@@ -4,6 +4,7 @@ package com.kf7mxe.prescent
 import com.lightningkite.lightningserver.ForbiddenException
 import com.lightningkite.lightningserver.NotFoundException
 import com.lightningkite.lightningserver.auth.testAuth
+import com.lightningkite.lightningserver.runtime.test.TestRunner
 import com.lightningkite.lightningserver.runtime.test.test
 import com.lightningkite.lightningserver.settings.set
 import com.lightningkite.lightningserver.typed.test
@@ -17,7 +18,7 @@ import com.lightningkite.services.database.condition
 import com.lightningkite.services.database.eq
 import com.lightningkite.services.database.insertOne
 import com.lightningkite.services.database.modification
-import com.lightningkite.toEmailAddress
+import com.lightningkite.services.data.toEmailAddress
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -30,6 +31,7 @@ class ServerTest {
     @Test
     fun organizationCrud(): Unit = runBlocking {
         Server.test(settings = { database set Database.Settings("ram") }) {
+            contextOf<TestRunner<*>>().execute {
             // Create admin user
             val admin = UserEndpoints.info.table().insertOne(
                 User(
@@ -47,12 +49,14 @@ class ServerTest {
             // Verify admin can read org
             val fetched = OrganizationEndpoints.rest.detail.test(org._id, UserAuth.testAuth(admin), Unit)
             assertEquals("Test Org", fetched.name)
+            }
         }
     }
 
     @Test
     fun membershipCrud(): Unit = runBlocking {
         Server.test(settings = { database set Database.Settings("ram") }) {
+            contextOf<TestRunner<*>>().execute {
             // Create admin user and org
             val admin = UserEndpoints.info.table().insertOne(
                 User(
@@ -87,12 +91,14 @@ class ServerTest {
             assertEquals(org._id, membership.organization)
             assertEquals(member._id, membership.user)
             assertEquals(MemberRole.Member, membership.role)
+            }
         }
     }
 
     @Test
     fun organizationPermissions(): Unit = runBlocking {
         Server.test(settings = { database set Database.Settings("ram") }) {
+            contextOf<TestRunner<*>>().execute {
             // Set up: admin, regular user, org, and membership
             val admin = UserEndpoints.info.table().insertOne(
                 User(email = "admin@test.com".toEmailAddress(), name = "Admin", role = UserRole.Admin)
@@ -140,12 +146,14 @@ class ServerTest {
                 modification<Organization> { it.name assign "Renamed Org" }
             )
             assertEquals("Renamed Org", updated.name)
+            }
         }
     }
 
     @Test
     fun membershipPermissions(): Unit = runBlocking {
         Server.test(settings = { database set Database.Settings("ram") }) {
+            contextOf<TestRunner<*>>().execute {
             val admin = UserEndpoints.info.table().insertOne(
                 User(email = "admin@test.com".toEmailAddress(), name = "Admin", role = UserRole.Admin)
             )!!
@@ -198,12 +206,14 @@ class ServerTest {
                 Query<Membership>()
             )
             assertTrue(outsiderResults.isEmpty(), "Outsider should not see any memberships")
+            }
         }
     }
 
     @Test
     fun userRoleEscalation(): Unit = runBlocking {
         Server.test(settings = { database set Database.Settings("ram") }) {
+            contextOf<TestRunner<*>>().execute {
             val regularUser = UserEndpoints.info.table().insertOne(
                 User(email = "user@test.com".toEmailAddress(), name = "User", role = UserRole.User)
             )!!
@@ -211,11 +221,11 @@ class ServerTest {
             val userAuth = UserAuth.testAuth(regularUser)
 
             // User can read their own record
-            val self = UserEndpoints.rest.detail.test(regularUser._id, userAuth, Unit)
+            val self = UserEndpoints.rest.endpoints.detail.test(regularUser._id, userAuth, Unit)
             assertEquals("User", self.name)
 
             // User can modify their own name
-            val updated = UserEndpoints.rest.modify.test(
+            val updated = UserEndpoints.rest.endpoints.modify.test(
                 regularUser._id, userAuth,
                 modification<User> { it.name assign "Updated Name" }
             )
@@ -225,10 +235,11 @@ class ServerTest {
             // The updateRestrictions narrow the query condition so the record doesn't match,
             // resulting in NotFoundException (the record "disappears" when attempting forbidden modifications).
             assertFailsWith<NotFoundException> {
-                UserEndpoints.rest.modify.test(
+                UserEndpoints.rest.endpoints.modify.test(
                     regularUser._id, userAuth,
                     modification<User> { it.role assign UserRole.Admin }
                 )
+            }
             }
         }
     }
@@ -236,6 +247,7 @@ class ServerTest {
     @Test
     fun authFlow(): Unit = runBlocking {
         Server.test(settings = { database set Database.Settings("ram") }) {
+            contextOf<TestRunner<*>>().execute {
             // Create users with different roles
             val adminUser = UserEndpoints.info.table().insertOne(
                 User(email = "admin@test.com".toEmailAddress(), name = "Admin", role = UserRole.Admin)
@@ -249,15 +261,16 @@ class ServerTest {
             val userAuth = UserAuth.testAuth(regularUser)
 
             // Admin can list users they have permission to see
-            val adminResults = UserEndpoints.rest.list.test(adminAuth, Query<User>())
+            val adminResults = UserEndpoints.rest.endpoints.list.test(adminAuth, Query<User>())
             assertTrue(adminResults.isNotEmpty(), "Admin should see at least one user")
             assertTrue(adminResults.any { it._id == adminUser._id }, "Admin should see themselves")
             assertTrue(adminResults.any { it._id == regularUser._id }, "Admin should see the regular user")
 
             // Regular user can only see their own record
-            val userResults = UserEndpoints.rest.list.test(userAuth, Query<User>())
+            val userResults = UserEndpoints.rest.endpoints.list.test(userAuth, Query<User>())
             assertEquals(1, userResults.size, "Regular user should only see themselves")
             assertEquals(regularUser._id, userResults.first()._id)
+            }
         }
     }
 }

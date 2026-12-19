@@ -841,3 +841,126 @@ Renamed `currentPitch` → `currentElevation` to reflect the corrected meaning.
 - `apps/src/commonMain/kotlin/.../views/CameraPage.kt` — Added `sphereDriftCorrection = sphereDriftCorrection` pass-through in `cameraView()` call (was missing from previous session).
 
 - `apps/src/androidMain/kotlin/.../views/PhotoSphereProcessor.android.kt` — Removed duplicate `computeVisualRotation()` function (non-suspend copy at end of file was identical to `computeVisualRotationSync` and would shadow the actual suspend function).
+
+### 2026-07-03 14:30
+
+**Session goal:** Add expect/actual for detecting display orientation changes (portrait vs landscape).
+
+**Files changed:**
+
+- `apps/src/commonMain/kotlin/.../utils/orientation.kt` *(new)* — Declares `DisplayOrientation` enum (Portrait, Landscape) and `expect fun displayOrientation(): Signal<DisplayOrientation>` so KiteUI views can reactively respond to device rotation.
+
+- `apps/src/androidMain/kotlin/.../utils/orientation.android.kt` *(new)* — `actual` implementation using `AndroidAppContext.applicationCtx.resources.configuration.orientation` for initial value and `ComponentCallbacks.onConfigurationChanged` for updates. Cached as a lazy singleton Signal.
+
+- `apps/src/iosMain/kotlin/.../utils/orientation.ios.kt` *(new)* — `actual` implementation using `UIDevice.currentDevice.orientation` and `NSNotificationCenter` observer on `UIDevice.orientationDidChangeNotification`. Face-up/Face-down orientation resolves to `null` (last valid orientation preserved). Cached as a lazy singleton Signal.
+
+- `apps/src/jsMain/kotlin/.../utils/orientation.js.kt` *(new)* — `actual` implementation using `window.matchMedia("(orientation: portrait)")` with a `change` event listener. Cached as a lazy singleton Signal.
+
+### 2026-07-14 00:00
+
+**Session goal:** Add haptic feedback (vibration) when the user switches capture modes via the portrait mode slider.
+
+- `apps/src/commonMain/kotlin/.../utils/haptics.kt` *(new)* — Declares `expect fun performHapticFeedback()` for triggering a light haptic/vibration on mode change.
+
+- `apps/src/androidMain/kotlin/.../utils/haptics.android.kt` *(new)* — `actual` implementation using Android `Vibrator` service with `VibrationEffect.createOneShot(20ms)` for a short tick. Handles API 26+ (`VibrationEffect`) and pre-26 fallback. Uses `VibratorManager` on API 31+.
+
+- `apps/src/jsMain/kotlin/.../utils/haptics.js.kt` *(new)* — No-op `actual` (haptic not applicable on web).
+
+- `apps/src/iosMain/kotlin/.../utils/haptics.ios.kt` *(new)* — No-op `actual` (placeholder for future iOS implementation).
+
+- `apps/src/commonMain/kotlin/.../views/CameraPage.kt` *(modified)* — Added `performHapticFeedback()` call in the portrait mode's `reactive {}` block (the Master State Listener) so a short vibration fires whenever `captureMode` changes during slider scrolling.
+
+### 2026-11-09 00:32
+
+**Session goal:** Upgrade the repo to lightningServer `5.4.0-prerelease-113-2148e0edd`, lightningServerKiteui `9.4.0-prerelease-32-f590d3e`, serviceAbstractions `1.4.0-prerelease-143-52a6622d`, kiteui `8.4.0-prerelease-276-ec117d50b`, and fix all resulting build breakage.
+
+**Files changed:**
+
+- `gradle/libs.versions.toml` — Set the four requested versions. Also bumped `kotlin` 2.3.21 → 2.4.21, `ksp` 2.3.6 → 2.3.12, `kfc` 16.5.0 → 19.16.0, `jsPlainObjects` 2.3.0 → 2.4.20 (the new libraries' JS klibs declare `metadata_version=2.4.0`; Kotlin 2.3.21 ICEd. Combo matches ls-kiteui-ai-sandbox/starter; jsPlainObjects 2.4.20 because 2.4.21 only ships the gradle96 plugin variant and this repo stays on Gradle 9.4.1). Also `camerax` 1.4.0 → 1.4.2 (1.4.0 not in any local cache; only reachable repo for it is blocked) and added `lightningServer-sessions-totp` (TimeBasedOTPProofEndpoints moved to that module).
+
+- `build.gradle.kts` (root) — Aligned every `com.lightningkite.services` dependency to `serviceAbstractions` via `resolutionStrategy.eachDependency`. lightningServer's `media-shared` pins `files/basis:1.4.0-prerelease-102` and kiteui pins `telemetry-shared:1.4.0-prerelease-129`; the old `basis:102` still bundles telemetry classes that `telemetry-shared:129` also ships, failing `:apps:checkDebugDuplicateClasses` with duplicate `com.lightningkite.services.telemetry.*` classes. At 143 basis no longer bundles them.
+
+- `server/build.gradle.kts` — Added `implementation(libs.lightningServer.sessions.totp)`.
+
+- `server/src/main/kotlin/.../Server.kt` — `PublicFileSystem` → `ExternalFileSystem`, `S3PublicFileSystem` → `S3ExternalFileSystem` (service-abstractions rename).
+
+- `server/src/main/kotlin/.../data/{User,AppRelease,FcmToken,Membership,Organization}Endpoints.kt` — `modelInfo(...)` now requires `tableName` (added PascalCase model names, matching starter). Boolean `condition<T>(x)` overload is gone → `Condition(x)` (lambda form `condition {}` still compiles). `UserEndpoints`: `ModelRestEndpointsAndUpdatesWebsocket` → `...WebSocket` capitalization; websocket key `User_email` → `User.email` (processor now generates `User.Companion.email: Field` instead of `val User_email`).
+
+- `server/src/main/kotlin/.../UserAuth.kt` — `AuthEndpoints` ctor now requires `cache = Server.cache`. Email proof template's `to` is already an `EmailAddress`, so dropped `.toEmailAddress()`.
+
+- `server/src/main/kotlin/.../Seed.kt` — `ModelInfo.table()` now needs `context(ServerRuntime)`; wrapped the seed body in `Engine.execute("seed", Invocation.Unrequested(Execution.Direct(...)))` (same pattern as lightning-server's TestRunner), with a private `SeedAbort` throwable replacing `return@runBlocking` (non-local return is prohibited inside the crossinline execute lambda).
+
+- `server/src/main/kotlin/.../deployments.kt` — Added `override val applicationVpc: AwsVpc = AwsVpc.None` (new abstract member); `telemetrySettings.direct(OpenTelemetrySettings(...))` → `direct(TelemetryBackend.Settings("console", batching = null))` (`telemetrySettings` is now `ServerSetting<TelemetryBackend.Settings, ...>`).
+
+- `apps/src/commonMain/.../App.kt` — `appNav(navigator, dialog)` → `appNav(navigator)` (dialog argument removed from KiteUI's appNav/appBase).
+
+- `apps/src/androidMain/.../MainActivity.kt` — `Throwable_report = {...}` assignment removed by KiteUI; migrated to `ThrowableReporter.removeDefaultHandler()` + `ThrowableReporter.global.register {...}`, placed in `companion object init` so it registers once per process (onCreate can re-run).
+
+- `apps/src/jsMain/.../utils/fcmSetup.js.kt` — `ConsoleRoot` → `Log` (typealias now `DeprecationLevel.ERROR`).
+
+- `apps/src/{jsMain,iosMain}/.../views/QuadBayerProcessor.{js,ios}.kt` *(new)* — Missing `actual` stubs returning `null`, mirroring the other processor stubs; the `expect processQuadBayer` (user's quad-bayer WIP) only had an android actual, breaking `:apps:compileKotlinJs`.
+
+**Environment notes:** The sandbox shares the user's Gradle cache read-only via `GRADLE_RO_DEP_CACHE`; the Kotlin `cocoapods` plugin marker for 2.3.21 was never cached and the Plugin Portal is blocked, so a synthesized marker POM (copied from 2.3.20 with the version swapped) was placed in the agent's `mavenLocal` (`~/.m2/repository/org/jetbrains/kotlin/native/cocoapods/...`) — not a repo change. `org.opencv:opencv:4.10.0` was fetched by the user running the Android build outside the sandbox.
+
+**Verification:** `./gradlew :server:compileKotlin :shared:compileKotlinJvm :shared:compileKotlinJs :shared:compileDebugKotlinAndroid :apps:compileKotlinJs :apps:compileDebugKotlinAndroid :apps:checkDebugDuplicateClasses` — BUILD SUCCESSFUL (iOS targets are Mac-gated and not compiled here).
+
+### 2026-11-09 11:14
+
+Memory/resource-leak bug fixes from a code scan (OpenCV `Mat` lifecycle only; no behavior changes, no build run):
+
+- `apps/src/androidMain/.../PhotoSphereProcessor.android.kt` — Input frames are now identity-tracked and released in a `finally` (the `catch` previously leaked every loaded frame); hoisted the three per-frame `FloatArray(eqH*eqW)` maps plus the `mapX`/`mapY`/`weightMap` Mats out of the per-frame loop in `processSphereOrientations` (33MB each per frame at 4096x2048) and release them once after the loop.
+
+- `apps/src/androidMain/.../QuadBayerProcessor.android.kt` — Added a `track()`/identity-set `finally` so `normalized`/`merged`/`bayer16Full`/`rgb16Full`/`rgb32f`/`rgb16Half`/`scaled` can't leak if a step throws; released the throwaway `MatOfDouble` stddev args in `autoWhiteBalance` and the contrast-stretch `mean`/`stddev` in `toneMapReinhard` (plus the `*Avg` results); wrapped the `FileOutputStream` in `saveRawAsDng` with `use {}`.
+
+- `apps/src/androidMain/.../QuadBayerEngine.android.kt` — RAW capture copy now honors `rowStride`/`pixelStride` (row-by-row) instead of assuming tightly packed rows; `readRawFile` validates header presence, dimensions, and exact payload size before parsing instead of silently accepting truncated files.
+
+- `apps/src/androidMain/.../SpatialProcessor.android.kt` — Identity-tracked `finally` covering `left`/`right`, `rectLeft`/`rectRight`, `sbs`, `depthColor`, `anaglyph` (file-IO failures previously skipped all releases); nested `try/finally` in the feature block releasing `kpL/kpR/descL/descR/matches/srcPts/dstPts/inlierMask` on any throw; hoisted `kpL.toList()`/`kpR.toList()` out of the `.map` (was O(n²)); recycled the three JPEG bitmaps.
+
+- `apps/src/androidMain/.../HdrAlgorithms.android.kt` — Released the intermediate full-res float `f` in `multiScaleGuidedFusion`; `buildGuidedPyramid` now owns pyramid levels directly (mirrors `buildLaplacianPyramid`, no orphaned `current`/`down` clones); `estimateNoiseModel` releases `gray` on the tiny-image early return; `multiFrameSuperResolution` logs ECC failures via `Log.w`; airlight estimation replaced the per-pixel JNI loop with a single masked `Core.mean` (same semantics) plus a zero-airlight guard so the transmission divide can't produce Inf/NaN.
+
+- `apps/src/androidMain/.../HdrProcessor.android.kt` — `alignECC` releases `warpMat`/`gray` in `finally` and `warped` in the failure path (both always leaked before); `alignFeature` wrapped per-frame work in `try/finally` releasing `gray/kp/desc/matches/refPts/imgPts/mask/homography` and the function-level `refGray/refKp/refDesc`, so a throw from `findHomography`/`warpPerspective` no longer leaks.
+
+- `apps/src/androidMain/.../FocusStackProcessor.android.kt` — `alignFocusFrames` releases the pre-allocated `aligned` list before returning clones on the partial/failure paths (mirrors `HdrProcessor.alignMTB`).
+
+- `apps/src/androidMain/.../NightSightProcessor.android.kt` — `stackHdrFrames` and `stackLaplacianFrames` now track their intermediates (`times`/`response`/`hdr`/`ldr`, `pyramids`/`blended`/`current`/`up`) so the catch blocks release them before falling back to average stacking.
+
+**Note:** `stackMedianFrames`' progressive `floatMats` release was evaluated and left alone — every float Mat is read by all three channel passes, so freeing them progressively without restructuring the algorithm gains nothing.
+
+### 2026-11-09 11:33
+
+**Session goal:** Implement the full fix plan from the repo-wide code scan, apps-only (server left untouched as unfinished WIP per user), in phases. Two user decisions shaped it: keep the app **camera-first** (no login gate while the backend is unfinished) and **remove FCM entirely** until the backend notification work lands. The androidMain processor leak sweep is logged in the 11:14 entry above (run by a parallel agent); this entry covers everything else.
+
+**Phase 1 — crashes & upgrade regressions:**
+- `GlobalNavigator.main` now assigned in `jsMain/Main.kt` and `iosMain/App.ios.kt` (was android-only → Gallery/Back crashed on Web and iOS).
+- `CameraPage.kt` — unwrapped the nested `onClick` (settings button needed two taps); replaced `text()`-inside-`reactive {}` view creation (portrait + landscape) with `text { ::content { … } }`; the bookend carousel width moved to `dynamicSizeConstraints { }` so **window resizes no longer rebuild the whole ~450-view tree** (orientation changes still do — the two branches contain live camera views, so building both once isn't possible without two camera bindings). Removed the dead mode-button `onClick`/`isProgrammaticScrolling` block.
+- `NightSightPage.kt` — the lucky-frame card, dark-frame status text, and star-trail row were built inside `reactive {}`; converted to `shownWhen`/`::content` bindings with small side-effect reactives for the resets.
+- `CameraView.android.kt` — camera now **gated on the permission result** (grant resumes `startCamera`, deny no longer risks `SecurityException`); rotation sensor listener unregistered + per-render executor shut down in the detach listener; quad-bayer decode/gallery-save moved off `Dispatchers.Main`.
+- `QuadBayerEngine.android.kt` — frame index allocated atomically at capture time (the `paths.size` race could overwrite `frame_0.raw`); the capture latch now counts down **after** the frame is on disk; camera/session/reader/executor all closed in `finally` (error paths previously leaked an open camera until process restart).
+- `HdrProcessor.android.kt` — deleted the blanket "release originals early" loop: with alignment Skip/no-op pre-filters the originals were still aliased by `alignedMats` (release-then-use).
+- `FocusStackProcessor.android.kt` — full-size path now returns `saveToGallery`'s actual cache path instead of a bare filename (result image never displayed).
+- **Vite/CI (kfc 16→19 regression):** consolidated onto `apps/vite/vite.config.mjs` (env-var ports, backend **8081**, `strictPort: true`), deleted the now-dead `apps/vite.config.mjs` + stale `.example`, updated doc references; registered a `viteBuild` alias → `jsBrowserProductionVite` (CI, deployWeb tasks, and docs all referenced a task no kfc version ever defined); fixed terraform `dist_folder` → `../../build/dist/js/production` in both envs, registered `env("lk", "lk")`, and pointed `deploy.yml.template` at `deployWeblk` instead of the `myproject` template; wired the dead `props` env loop to `local.properties`.
+
+**Phase 2 — client correctness:**
+- All five processing pages (`HdrProcessingPage`, `NightSightPage`, `FocusStackPage`, `SpatialPage`, `PhotoSpherePage`) — `CancellationException` rethrown instead of swallowed; failures surfaced via a new `error` signal + banner (processors swallow internally, so `result == null` now reports too); split `isProcessing` into full/preview flags (a preview no longer blocks or drops a full run; full runs cancel the in-flight preview); stale saved results cleared when settings change; shared `PREVIEW_DEBOUNCE_MS` (600) replaced the scattered 600/800 delays; added the preview dependency gaps (NightSight dark-frame signals, FocusStack's four lens signals); Spatial result images now clear when their path is null.
+- `HdrProcessingPage` — fixed the persisted-settings race: the store-writing `reactive` is now gated on `mountTrigger` (set after `load {}` restores) and the `delay(200)` paper-over is gone; saved settings can no longer be clobbered with defaults on page entry.
+- `sdk/currentSession.kt` — 401 clears `sessionToken` (stops retrying a dead session); other errors and connectivity failures **keep** the token and no longer `deregisterToken()` (a network blip used to silently drop push registration); typo fixed.
+- `sdk/apiOptions.kt` + `apiOptions.js.kt` — `Local` port 8080→8081; deployed web builds default to `SameServer` instead of localhost (was broken for every hosted build); dead commented enum entries removed.
+- **FCM removed entirely:** deleted `fcmSetup.{kt,android.kt,js.kt,ios.kt}`, `firebase.kt`, `firebaseMessaging.kt`, `firebase-messaging-sw.js`; removed the notification-permission flow + `fcmToken`/`setFcmToken` from `App.kt`, token register/deregister from `currentSession.kt`, the Test-Notifications button from `HomeScreen.kt`, the firebase manifest service/meta-data, `firebase-messaging-ktx` and `npm("firebase")` deps, and their catalog entries. Generated SDK files left intact (server endpoints untouched).
+- `testing/*.sh` — `start-backend` health checks use `curl -sf` (any HTTP response used to count as healthy), admin token extracted with `grep -m1`, written `chmod 600`, no longer echoed to stdout; `start-frontend` readiness checks look for `/@vite/client` (any HTML used to match); `start-all` prints the real port 8941 and curl equivalents instead of the nonexistent `api.sh`/8951; `.claude/CLAUDE.md` and testing docs updated to match.
+
+**Phase 3 — memory, storage, lifecycle, cleanup, refactors:**
+- Capture chains (bracket/night/focus/spatial) share a `captureChainActive` guard like quad-bayer's (interleaved chains mixed frames on one `ImageCapture`/EV control), with `ic == null` abort paths that release the guard.
+- `GlobalScope` eliminated: quad-bayer runs on a `processingScope` cancelled on view detach; CameraPage drift computation uses `AppScope` (KiteUI's own scope).
+- `GhostOverlayView` no longer decodes files in `onDraw` — background single-thread decode, `onDraw` reads only ready bitmaps, cache bounded to the current capture session with recycled evictions (was ~3MB/frame growth + UI-thread I/O).
+- Startup storage sweep (`cleanupOldFiles()` in `fileUtils.android.kt`, called from `MainActivity`): filesDir capture trees pruned after 30 days (gallery-visible data, long TTL), cacheDir after 7 days.
+- `Float.fmt()` rounding fixed (0.96 printed "0.10"); `personalize.main.kts` example call commented out (it was live and would rename the repo); root `package-lock.json` deleted (stray copy, no root package.json); unused catalog entries (`coroutines-core/-test`, `graalVmNative`, `shadow`) and root aliases removed; debug `println`s and unused imports swept; `.claude/CLAUDE.md` + skill docs updated (Kotlin 2.4.21, `jsViteDev` instead of the kfc-disabled `jsBrowserDevelopmentRun`, ports).
+- **`HdrSettings` data class** (D4): `processHdr` went from 47 positional parameters to `(images, settings, maxSize)`; the android body is wrapped in `with(settings)` so the diff stays minimal; js/ios stubs collapsed to match.
+- **`QuadBayerAlgorithm` enum** (D5): `CameraPage`'s `Signal<Int>` + duplicated label list replaced with `Signal<QuadBayerAlgorithm>` (default matches the old `1` = Full Remosaic); `CameraView` expect/actuals and both call sites simplified.
+
+**Corrections / notes:**
+- Restored `maven("https://jitpack.io")` in `apps/build.gradle.kts` after removing it — the scan called it dead (no *direct* `com.github.*` dep), but kiteui's transitive `com.github.chrisbanes:PhotoView` needs it; removal broke `:apps:checkDebugAarMetadata`. Now carries a comment.
+- An `if (onMac)` reuse inside `plugins {}` was reverted — Gradle's plugins block is evaluated before script vals exist.
+
+**Deliberately skipped (would need on-device verification):** the CameraPage portrait/landscape `cameraContent()` extraction and the five-page processing scaffold (branches have drifted — carousel vs row — so unifying is a design change, not a refactor); the six MediaStore save paths (they diverge: multi-file outputs, per-processor naming — the storage half is covered by the TTL sweep instead).
+
+**Verification:** `./gradlew :server:compileKotlin :shared:compileKotlinJvm :shared:compileKotlinJs :shared:compileDebugKotlinAndroid :apps:compileKotlinJs :apps:compileDebugKotlinAndroid :apps:checkDebugDuplicateClasses` — **BUILD SUCCESSFUL**; `bash -n` on all testing scripts; `tomllib` parse of the version catalog; `terraform fmt -check` clean. **Not verified here:** the live `jsViteDev` web smoke test (npm registry is proxy-blocked — run `./testing/start-frontend.sh` outside the sandbox) and iOS (Mac-gated).

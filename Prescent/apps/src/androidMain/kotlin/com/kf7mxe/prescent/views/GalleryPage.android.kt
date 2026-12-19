@@ -32,3 +32,16 @@ actual fun deleteBracketSetFromDisk(bracketSet: GalleryPage.BracketSet) {
         Log.d("GalleryPage", "Deleted bracket set: ${bracketSet.folderName}")
     }
 }
+
+actual fun loadPhotoSpheresFromDisk(): List<String> =
+    File(AndroidAppContext.applicationCtx.filesDir, "spheres").listFiles()
+        // Claude: a 3D sphere's right eye is opened through its left-eye file, see rightEyePath
+        ?.filter { it.isFile && it.extension.lowercase() == "jpg" && !it.name.endsWith("_R.jpg") }
+        ?.sortedByDescending { it.name }
+        ?.map { it.absolutePath }
+        ?: emptyList()
+
+actual fun deletePhotoSphereFromDisk(path: String) {
+    File(path).delete()
+    rightEyePath(path)?.let { File(it).delete() }
+}

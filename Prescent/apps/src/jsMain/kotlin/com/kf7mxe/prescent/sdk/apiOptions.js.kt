@@ -1,14 +1,7 @@
 package com.kf7mxe.prescent.sdk
 
-import kotlinx.browser.window
-
 actual fun getDefaultServerBackend(): ApiOption {
-    val host = window.location.hostname
-    return when {
-//        host.contains("lightningkite") -> ApiOption.Dev
-//        host.contains("staging") -> ApiOption.Staging
-        host.contains("localhost") -> ApiOption.SameServer
-        else -> ApiOption.Local
-//        else -> ApiOption.Production
-    }
+    // Both dev (vite proxies /api to the test backend) and deployed builds talk to their
+    // own origin, so SameServer is correct everywhere. Local remains a manual option.
+    return ApiOption.SameServer
 }

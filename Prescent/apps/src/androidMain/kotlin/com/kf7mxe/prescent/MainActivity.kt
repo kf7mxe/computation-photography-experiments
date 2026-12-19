@@ -53,6 +53,8 @@ class MainActivity : KiteUiActivity() {
             Log.e("OpenCV", "OpenCV initialization failed")
         }
 
+        com.kf7mxe.prescent.utils.cleanupOldFiles()
+
         GlobalNavigator.main = main
         viewWriter.app(main, dialog)
     }

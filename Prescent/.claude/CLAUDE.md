@@ -10,8 +10,7 @@ This is a Kotlin multiplatform starter project using KiteUI for the frontend and
 - **KiteUI** (v8): Lightning Kite's declarative UI framework for multiplatform apps
 - **Lightning Server** (v5): Backend framework with typed endpoints, sessions, and WebSocket support
 - **Service Abstractions** (initial): Database, file storage, notifications, and email abstractions
-- Kotlin 2.2.20 with context parameters enabled
-- Firebase Cloud Messaging for push notifications
+- Kotlin 2.4.21 with context parameters enabled
 - MongoDB/JSON file database support
 - AWS Lambda deployment support
 
@@ -53,7 +52,7 @@ ls-kiteui-starter/
 ### Server Development
 
 ```bash
-# Start the development server (localhost:8080)
+# Start the development server (port comes from your settings; the test setup uses 8081)
 ./gradlew :server:serve
 
 # Run the server (alternative)
@@ -76,7 +75,7 @@ ls-kiteui-starter/
 
 ```bash
 # Run web development server with hot reload
-./gradlew :apps:jsBrowserDevelopmentRun
+./gradlew :apps:jsViteDev
 
 # Build production web bundle with Vite
 ./gradlew :apps:viteBuild
@@ -167,7 +166,7 @@ ls-kiteui-starter/
 2. **Create endpoints** in `server/src/main/kotlin/.../*Endpoints.kt`
 3. **Regenerate SDK** with `./gradlew :server:generateSdk`
 4. **Implement UI** in `apps/src/commonMain/kotlin/.../`
-5. **Test locally** with `./gradlew :server:serve` + `./gradlew :apps:jsBrowserDevelopmentRun`
+5. **Test locally** with `./gradlew :server:serve` + `./gradlew :apps:jsViteDev`
 
 ## Configuration
 
@@ -196,7 +195,7 @@ The project uses Firebase Cloud Messaging:
 
 ## Manual/Browser Testing
 
-The `testing/` directory contains scripts for AI-assisted browser testing. These use ports 8081 (backend) and 8951 (frontend) to avoid conflicts with other projects.
+The `testing/` directory contains scripts for AI-assisted browser testing. These use ports 8081 (backend) and 8941 (frontend) to avoid conflicts with other projects.
 
 ### Quick Start
 
@@ -210,9 +209,9 @@ The `testing/` directory contains scripts for AI-assisted browser testing. These
 ```bash
 ./testing/start-all.sh        # Start backend + frontend
 ./testing/start-backend.sh    # Start backend on :8081
-./testing/start-frontend.sh   # Start frontend on :8951
+./testing/start-frontend.sh   # Start frontend on :8941
 ./testing/stop-all.sh         # Stop all servers
-./testing/api.sh GET /path    # Make API calls
+curl -s http://localhost:8941/api/<path>  # Make API calls (via the vite proxy)
 ```
 
 ### Chrome Integration (Claude Code)
@@ -220,7 +219,7 @@ The `testing/` directory contains scripts for AI-assisted browser testing. These
 After running `prepare-browser-test.sh`, use Claude's Chrome MCP tools:
 
 1. `mcp__claude-in-chrome__tabs_context_mcp(createIfEmpty=true)`
-2. `mcp__claude-in-chrome__navigate(tabId=..., url='http://localhost:8951')`
+2. `mcp__claude-in-chrome__navigate(tabId=..., url='http://localhost:8941')`
 3. Inject session token if available (see `testing/.admin-token`)
 4. `mcp__claude-in-chrome__computer(action='screenshot')` for visual verification
 

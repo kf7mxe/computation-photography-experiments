@@ -32,6 +32,10 @@ actual suspend fun processQuadBayer(
 
     if (rawFiles.isEmpty()) return@withContext null
 
+    // Claude: every Mat created below is released in finally, whatever path is taken
+    val live = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Mat, Boolean>())
+    fun track(m: Mat): Mat = m.also { live.add(it) }
+
     try {
         val frames = rawFiles.map { QuadBayerEngine.readRawFile(it) }
         val refFrame = frames.first()
@@ -43,9 +47,9 @@ actual suspend fun processQuadBayer(
         // Step 1: load and normalize all frames to [0,1] float Bayer
         val normalized = mutableListOf<Mat>()
         for (frame in frames) {
-            val raw16 = Mat(fullH, fullW, CvType.CV_16UC1)
+            val raw16 = track(Mat(fullH, fullW, CvType.CV_16UC1))
             raw16.put(0, 0, frame.pixels)
-            val f32 = Mat(fullH, fullW, CvType.CV_32FC1)
+            val f32 = track(Mat(fullH, fullW, CvType.CV_32FC1))
             raw16.convertTo(f32, CvType.CV_32FC1)
             raw16.release()
             val avgBlack = (frame.blackLevel[0] + frame.blackLevel[1]
@@ -77,7 +81,7 @@ actual suspend fun processQuadBayer(
         // Step 2: merge multiple frames (average)
         val merged: Mat
         if (normalized.size > 1) {
-            merged = Mat(normalized[0].size(), CvType.CV_32FC1, Scalar.all(0.0))
+            merged = track(Mat(normalized[0].size(), CvType.CV_32FC1, Scalar.all(0.0)))
             for (m in normalized) Core.add(merged, m, merged)
             Core.divide(merged, Scalar.all(normalized.size.toDouble()), merged)
             normalized.forEach { if (it != merged) it.release() }
@@ -118,16 +122,16 @@ actual suspend fun processQuadBayer(
         // Step 3: full-resolution demosaic first, then downscale.
         // Quad Bayer has all 4 colors in each 2×2 cluster — subsampling before
         // demosaic would pick only red pixels (all-Red Bayer → B&W output).
-        val bayer16Full = Mat(fullH, fullW, CvType.CV_16UC1)
+        val bayer16Full = track(Mat(fullH, fullW, CvType.CV_16UC1))
         merged.convertTo(bayer16Full, CvType.CV_16UC1, 65535.0)
         merged.release()
 
-        val rgb16Full = Mat(fullH, fullW, CvType.CV_16UC3)
+        val rgb16Full = track(Mat(fullH, fullW, CvType.CV_16UC3))
         Imgproc.cvtColor(bayer16Full, rgb16Full, bayerCode)
         bayer16Full.release()
 
-        val rgb32f = Mat(outH, outW, CvType.CV_32FC3)
-        val rgb16Half = Mat()
+        val rgb32f = track(Mat(outH, outW, CvType.CV_32FC3))
+        val rgb16Half = track(Mat())
         Imgproc.resize(rgb16Full, rgb16Half, Size(outW.toDouble(), outH.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
         rgb16Full.release()
         rgb16Half.convertTo(rgb32f, CvType.CV_32FC3, 1.0 / 65535.0)
@@ -165,7 +169,7 @@ actual suspend fun processQuadBayer(
         if (maxPreviewSize > 0) {
             val scale = maxPreviewSize.toDouble() / maxOf(outW, outH).coerceAtLeast(1)
             if (scale < 1.0) {
-                val scaled = Mat()
+                val scaled = track(Mat())
                 Imgproc.resize(rgb32f, scaled, Size((outW * scale).toDouble(), (outH * scale).toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
                 rgb32f.release()
                 return@withContext saveToJpeg(scaled, "quadbayer")
@@ -176,16 +180,21 @@ actual suspend fun processQuadBayer(
     } catch (e: Exception) {
         Log.e("QuadBayer", "Processing failed", e)
         return@withContext null
+    } finally {
+        for (m in live) {
+            try { m.release() } catch (_: Exception) {}
+        }
     }
 }
 
 private fun bayerPatternToCode(pattern: Int): Int {
+    // Claude: OpenCV names Bayer codes by the 2nd-row/2nd-column pixel, so Camera2's RGGB is OpenCV's "BG"
     return when (pattern) {
-        0 -> Imgproc.COLOR_BayerRG2BGR_EA
-        1 -> Imgproc.COLOR_BayerGR2BGR_EA
-        2 -> Imgproc.COLOR_BayerGB2BGR_EA
-        3 -> Imgproc.COLOR_BayerBG2BGR_EA
-        else -> Imgproc.COLOR_BayerRG2BGR_EA
+        0 -> Imgproc.COLOR_BayerBG2BGR // RGGB
+        1 -> Imgproc.COLOR_BayerGB2BGR // GRBG
+        2 -> Imgproc.COLOR_BayerGR2BGR // GBRG
+        3 -> Imgproc.COLOR_BayerRG2BGR // BGGR
+        else -> Imgproc.COLOR_BayerBG2BGR
     }
 }
 
@@ -195,13 +204,19 @@ private fun autoWhiteBalance(bgr: Mat) {
     val bAvg = MatOfDouble()
     val gAvg = MatOfDouble()
     val rAvg = MatOfDouble()
-    Core.meanStdDev(channels[0], bAvg, MatOfDouble())
-    Core.meanStdDev(channels[1], gAvg, MatOfDouble())
-    Core.meanStdDev(channels[2], rAvg, MatOfDouble())
+    val bStd = MatOfDouble()
+    val gStd = MatOfDouble()
+    val rStd = MatOfDouble()
+    Core.meanStdDev(channels[0], bAvg, bStd)
+    Core.meanStdDev(channels[1], gAvg, gStd)
+    Core.meanStdDev(channels[2], rAvg, rStd)
 
     val meanB = bAvg.let { it.get(0, 0)[0] }
     val meanG = gAvg.let { it.get(0, 0)[0] }
     val meanR = rAvg.let { it.get(0, 0)[0] }
+
+    bAvg.release(); gAvg.release(); rAvg.release()
+    bStd.release(); gStd.release(); rStd.release()
 
     if (meanG > 0.01) {
         if (meanR > 0.01) Core.multiply(channels[2], Scalar.all(meanG / meanR), channels[2])
@@ -266,6 +281,7 @@ private fun toneMapReinhard(bgr: Mat) {
     Core.meanStdDev(gray, mean, stddev)
     val m = mean.get(0, 0)[0]
     val s = stddev.get(0, 0)[0]
+    mean.release(); stddev.release()
     val lowClip = (m - 2.5 * s).coerceAtLeast(0.0)
     val highClip = (m + 2.5 * s).coerceAtMost(1.0)
     val range = (highClip - lowClip).coerceAtLeast(0.001)
@@ -348,6 +364,8 @@ private fun saveToJpeg(rgb32f: Mat, subDir: String): String {
     val dir = File(context.filesDir, "$subDir/${System.currentTimeMillis()}").also { it.mkdirs() }
     val outputFile = File(dir, "result.jpg")
 
+    // Claude: the pipeline is BGR, but matToBitmap expects RGB.
+    Imgproc.cvtColor(rgb32f, rgb32f, Imgproc.COLOR_BGR2RGB)
     val bgr8u = Mat(rgb32f.size(), CvType.CV_8UC3)
     rgb32f.convertTo(bgr8u, CvType.CV_8UC3, 255.0)
     rgb32f.release()
@@ -480,17 +498,19 @@ fun saveRawAsDng(frame: QuadBayerEngine.RawFrame, outputPath: String) {
     buf.putInt(stripOffsetsPos, buf.position())
 
     // Write header + tags to file
-    val fos = FileOutputStream(outputPath)
-    fos.write(buf.array(), 0, buf.position())
+    FileOutputStream(outputPath).use { fos ->
+        fos.write(buf.array(), 0, buf.position())
 
-    // Write raw pixel data separately (doesn't need to fit in buf)
-    val pixelBuf = ByteBuffer.allocate(rawDataSize).order(ByteOrder.LITTLE_ENDIAN)
-    pixelBuf.asShortBuffer().put(pixels)
-    fos.write(pixelBuf.array())
-    fos.close()
+        // Write raw pixel data separately (doesn't need to fit in buf)
+        val pixelBuf = ByteBuffer.allocate(rawDataSize).order(ByteOrder.LITTLE_ENDIAN)
+        pixelBuf.asShortBuffer().put(pixels)
+        fos.write(pixelBuf.array())
+    }
 }
 
 fun matToBitmap(rgb32f: Mat): Bitmap {
+    // Claude: the pipeline is BGR, but matToBitmap expects RGB.
+    Imgproc.cvtColor(rgb32f, rgb32f, Imgproc.COLOR_BGR2RGB)
     val bgr8u = Mat(rgb32f.size(), CvType.CV_8UC3)
     rgb32f.convertTo(bgr8u, CvType.CV_8UC3, 255.0)
     val bitmap = Bitmap.createBitmap(bgr8u.cols(), bgr8u.rows(), Bitmap.Config.ARGB_8888)

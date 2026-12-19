@@ -42,15 +42,17 @@ kotlin {
 }
 
 dependencies {
-    configurations.filter { it.name.startsWith("ksp") && it.name != "ksp" }.forEach {
-        add(it.name, libs.services.database.processor)
-    }
+    // Only the common metadata task generates sources for the multiplatform module.
+    add("kspCommonMainMetadata", libs.services.database.processor)
 }
+
+tasks.matching { (it.name.startsWith("ksp") || it.name.startsWith("compile")) && it.name != "kspCommonMainKotlinMetadata" }
+    .configureEach { dependsOn("kspCommonMainKotlinMetadata") }
 
 
 android {
     namespace = "com.kf7mxe.prescent.shared"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         minSdk = 26
