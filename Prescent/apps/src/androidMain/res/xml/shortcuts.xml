@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="night" android:enabled="true" android:icon="@drawable/ic_shortcut_night"
+        android:shortcutShortLabel="@string/shortcut_night" android:shortcutLongLabel="@string/shortcut_night">
+        <intent android:action="android.intent.action.VIEW"
+            android:targetPackage="com.kf7mxe.prescent" android:targetClass="com.kf7mxe.prescent.MainActivity">
+            <extra android:name="mode" android:value="night"/>
+        </intent>
+    </shortcut>
+    <shortcut android:shortcutId="hdr" android:enabled="true" android:icon="@drawable/ic_shortcut_hdr"
+        android:shortcutShortLabel="@string/shortcut_hdr" android:shortcutLongLabel="@string/shortcut_hdr">
+        <intent android:action="android.intent.action.VIEW"
+            android:targetPackage="com.kf7mxe.prescent" android:targetClass="com.kf7mxe.prescent.MainActivity">
+            <extra android:name="mode" android:value="hdr"/>
+        </intent>
+    </shortcut>
+    <shortcut android:shortcutId="scan" android:enabled="true" android:icon="@drawable/ic_shortcut_scan"
+        android:shortcutShortLabel="@string/shortcut_scan_short" android:shortcutLongLabel="@string/shortcut_scan">
+        <intent android:action="android.intent.action.VIEW"
+            android:targetPackage="com.kf7mxe.prescent" android:targetClass="com.kf7mxe.prescent.MainActivity">
+            <extra android:name="mode" android:value="scan"/>
+        </intent>
+    </shortcut>
+    <shortcut android:shortcutId="timelapse" android:enabled="true" android:icon="@drawable/ic_shortcut_timelapse"
+        android:shortcutShortLabel="@string/shortcut_timelapse" android:shortcutLongLabel="@string/shortcut_timelapse">
+        <intent android:action="android.intent.action.VIEW"
+            android:targetPackage="com.kf7mxe.prescent" android:targetClass="com.kf7mxe.prescent.MainActivity">
+            <extra android:name="mode" android:value="timelapse"/>
+        </intent>
+    </shortcut>
+</shortcuts>

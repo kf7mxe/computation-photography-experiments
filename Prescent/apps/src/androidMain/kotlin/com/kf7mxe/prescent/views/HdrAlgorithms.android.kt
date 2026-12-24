@@ -13,6 +13,8 @@ import org.opencv.core.TermCriteria
 import org.opencv.imgproc.Imgproc
 import org.opencv.video.Video
 import kotlin.math.abs
+import kotlin.math.ln
+import kotlin.math.log2
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -97,79 +99,12 @@ fun multiScaleGuidedFusion(
     if (mats.size == 1) return mats[0].clone()
     Log.d(TAG, "Multi-Scale Guided Fusion: ${mats.size} frames, ${cfg.levels} levels")
 
-    val luminances = mats.map { mat ->
-        val f = Mat(); mat.convertTo(f, CvType.CV_32F, 1.0 / 255.0)
-        val l = Mat(); Imgproc.cvtColor(f, l, Imgproc.COLOR_RGB2GRAY)
-        f.release()
-        l
+    val weights = mats.map { wellExposedness(it) }
+    // Claude: each level is edge-preserving smoothed before taking its detail, so noise is left out while edges stay
+    val out = pyramidBlend(mats, weights, cfg.levels) { level ->
+        Mat().also { Imgproc.bilateralFilter(level, it, cfg.bilateralRadius, cfg.sigmaColor / 255.0, cfg.sigmaSpace) }
     }
-    val colors = mats.map { mat ->
-        val f = Mat(); mat.convertTo(f, CvType.CV_32F, 1.0 / 255.0); f
-    }
-
-    data class GuidedPyramid(val base: List<Mat>, val detail: List<Mat>)
-    fun buildGuidedPyramid(img: Mat): GuidedPyramid {
-        val base = mutableListOf<Mat>()
-        val detail = mutableListOf<Mat>()
-        // Claude: base owns each level directly (mirrors buildLaplacianPyramid) so nothing is orphaned
-        base.add(img.clone())
-        for (i in 1..cfg.levels) {
-            val down = Mat()
-            Imgproc.pyrDown(base[i - 1], down)
-            base.add(down)
-        }
-        for (i in 0 until cfg.levels) {
-            val up = Mat()
-            Imgproc.pyrUp(base[i + 1], up, base[i].size())
-            val bilateralBase = Mat()
-            // Claude: pyramid levels are float [0,1] but sigmaColor is expressed on the 0..255 scale
-            Imgproc.bilateralFilter(base[i], bilateralBase, cfg.bilateralRadius, cfg.sigmaColor / 255.0, cfg.sigmaSpace)
-            val d = Mat()
-            Core.subtract(bilateralBase, up, d)
-            detail.add(d)
-            bilateralBase.release()
-            up.release()
-        }
-        return GuidedPyramid(base, detail)
-    }
-
-    val pyramids = luminances.map { buildGuidedPyramid(it) }
-
-    val mergedDetail = mutableListOf<Mat>()
-    for (level in 0 until cfg.levels) {
-        val merged = Mat.zeros(pyramids[0].detail[level].size(), CvType.CV_32F)
-        for (f in pyramids.indices) {
-            Core.add(merged, pyramids[f].detail[level], merged)
-        }
-        Core.multiply(merged, Scalar(1.0 / pyramids.size), merged)
-        mergedDetail.add(merged)
-    }
-
-    var recon = pyramids[0].base[cfg.levels].clone()
-    for (level in cfg.levels - 1 downTo 0) {
-        val up = Mat()
-        Imgproc.pyrUp(recon, up, pyramids[0].base[level].size())
-        val temp = Mat()
-        Core.add(up, mergedDetail[level], temp)
-        recon.release(); recon = temp; up.release()
-    }
-
-    val colorLum = Mat()
-    Imgproc.cvtColor(colors[0], colorLum, Imgproc.COLOR_RGB2GRAY)
-    val ratio = Mat()
-    Core.divide(recon, colorLum, ratio)
-    val channels = mutableListOf<Mat>()
-    Core.split(colors[0], channels)
-    for (ch in channels) { Core.multiply(ch, ratio, ch); Core.max(ch, Scalar(0.0), ch); Core.min(ch, Scalar(1.0), ch) }
-    val result = Mat()
-    Core.merge(channels, result)
-    val out = Mat()
-    result.convertTo(out, CvType.CV_8UC3, 255.0)
-
-    luminances.forEach { it.release() }; colors.forEach { it.release() }
-    pyramids.forEach { p -> p.base.forEach { it.release() }; p.detail.forEach { it.release() } }
-    mergedDetail.forEach { it.release() }; recon.release(); colorLum.release()
-    ratio.release(); channels.forEach { it.release() }; result.release()
+    weights.forEach { it.release() }
     return out
 }
 
@@ -213,9 +148,13 @@ fun exposureStackJointDenoise(
     Imgproc.bilateralFilter(underLum, denoisedUnder, cfg.bilateralRadius, cfg.sigmaColor * 2 / 255.0, cfg.sigmaSpace)
 
     // Compute well-exposed edge mask (where well-exposed has texture)
+    // Claude: gradient magnitude; a single Sobel(1, 1) is the cross derivative and misses straight edges
+    val gx = Mat(); val gy = Mat()
+    Imgproc.Sobel(wellLum, gx, CvType.CV_32F, 1, 0, 3)
+    Imgproc.Sobel(wellLum, gy, CvType.CV_32F, 0, 1, 3)
     val wellEdges = Mat()
-    Imgproc.Sobel(wellLum, wellEdges, CvType.CV_32F, 1, 1, 3)
-    Core.absdiff(wellEdges, Scalar.all(0.0), wellEdges)
+    Core.magnitude(gx, gy, wellEdges)
+    gx.release(); gy.release()
     Core.normalize(wellEdges, wellEdges, 0.0, 1.0, Core.NORM_MINMAX)
 
     // Blend: where guide has edges, keep original underexposed detail
@@ -235,6 +174,7 @@ fun exposureStackJointDenoise(
 
     val ratio = Mat()
     val origLum = Mat(); Imgproc.cvtColor(underF, origLum, Imgproc.COLOR_RGB2GRAY)
+    Core.max(origLum, Scalar(1e-6), origLum)
     Core.divide(blended, origLum, ratio)
     val chs = mutableListOf<Mat>()
     Core.split(underF, chs)
@@ -258,11 +198,13 @@ fun jointDenoiseBracketPair(
     cfg: JointDenoiseConfig = JointDenoiseConfig()
 ): List<Mat> {
     if (mats.size < 2) return mats
-    // Find the brightest (best-exposed) frame as guide
-    val wellIdx = mats.indices.maxByOrNull { i -> Core.mean(mats[i]).`val`[0] } ?: 0
+    // Claude: the guide is the frame closest to mid-grey; the brightest is often blown out and has no edges there
+    val brightness = mats.map { Core.mean(it).`val`.take(3).average() }
+    val wellIdx = mats.indices.minBy { abs(brightness[it] - 118.0) }
     val results = mats.toMutableList()
     for (i in mats.indices) {
-        if (i != wellIdx) {
+        // Claude: only darker frames are noisy enough to need it
+        if (brightness[i] < brightness[wellIdx]) {
             results[i] = exposureStackJointDenoise(mats[i], mats[wellIdx], cfg)
         }
     }
@@ -281,8 +223,7 @@ data class DehazeConfig(
     val patchSize: Int = 15,
     val omega: Double = 0.95,
     val t0: Double = 0.1,
-    val refineRadius: Int = 30,
-    val refineSigma: Double = 50.0
+    val refineRadius: Int = 30
 )
 
 fun darkChannelPriorDehaze(
@@ -336,9 +277,11 @@ fun darkChannelPriorDehaze(
     ones.release()
     Core.max(trans, Scalar(cfg.t0), trans)
 
-    // 4. Refine transmission with bilateral filter (guided filter proxy)
-    val transRefined = Mat()
-    Imgproc.bilateralFilter(trans, transRefined, cfg.refineRadius, cfg.refineSigma / 255.0, cfg.refineSigma / 2)
+    // 4. Refine transmission with a guided filter, so it follows the image's edges without halos
+    val gray = Mat(); Imgproc.cvtColor(floatMat, gray, Imgproc.COLOR_RGB2GRAY)
+    val transRefined = guidedFilter(gray, trans, maxOf(cfg.refineRadius, bgr.cols() / 50), 1e-3)
+    gray.release()
+    Core.max(transRefined, Scalar(cfg.t0), transRefined)
 
     // 5. Recover dehazed image
     val result = Mat()
@@ -461,8 +404,8 @@ fun multiFrameSuperResolution(
     Core.merge(wChans, weightMap3ch)
     Core.divide(accumulator, weightMap3ch, result)
     weightMap3ch.release()
-    Core.max(result, Scalar(0.0), result)
-    Core.min(result, Scalar(1.0), result)
+    Core.max(result, Scalar.all(0.0), result)
+    Core.min(result, Scalar.all(1.0), result)
 
     // Light unsharp mask sharpening
     if (cfg.sharpening > 0.01) {
@@ -471,6 +414,7 @@ fun multiFrameSuperResolution(
         val detail = Mat(); Core.subtract(lum, blurred, detail)
         val amount = cfg.sharpening * 0.5
         val enhanced = Mat(); Core.addWeighted(lum, 1.0, detail, amount, 0.0, enhanced)
+        Core.max(lum, Scalar(1e-6), lum)
         val ratio = Mat(); Core.divide(enhanced, lum, ratio)
         val chans = mutableListOf<Mat>(); Core.split(result, chans)
         for (ch in chans) { Core.multiply(ch, ratio, ch) }
@@ -507,59 +451,41 @@ fun retinexToneMap(
 ): Mat {
     Log.d(TAG, "Retinex tone mapping: ${mats.size} frames")
 
-    val floatMats = mats.map { m ->
-        val f = Mat(); m.convertTo(f, CvType.CV_32F, 1.0 / 255.0); f
-    }
-
     // Merge via simple average for Retinex decomposition
-    val merged = Mat.zeros(floatMats[0].size(), CvType.CV_32FC3)
-    for (fm in floatMats) Core.add(merged, fm, merged)
-    Core.multiply(merged, Scalar(1.0 / floatMats.size), merged)
+    val merged = Mat.zeros(mats[0].size(), CvType.CV_32FC3)
+    for (m in mats) Imgproc.accumulate(m, merged)
+    Core.multiply(merged, Scalar.all(1.0 / (255.0 * mats.size)), merged)
 
-    val channels = mutableListOf<Mat>()
-    Core.split(merged, channels)
+    // Claude: working on luminance alone keeps hues; per-channel Retinex shifts them
+    val lum = Mat()
+    Imgproc.cvtColor(merged, lum, Imgproc.COLOR_RGB2GRAY)
+    Core.max(lum, Scalar(1e-6), lum)
 
-    val resultChannels = mutableListOf<Mat>()
-    for (ch in channels) {
-        Core.max(ch, Scalar(1e-6), ch)
+    // Illumination = Gaussian blur (large-scale lighting)
+    val illumination = Mat()
+    val sigma = cfg.gaussianSigma * lum.previewShrink()
+    val kSize = ((sigma * 2.0).roundToInt() or 1).coerceAtLeast(3)
+    Imgproc.GaussianBlur(lum, illumination, Size(kSize.toDouble(), kSize.toDouble()), sigma)
 
-        // Illumination = Gaussian blur (large-scale lighting)
-        val illumination = Mat()
-        val kSize = ((cfg.gaussianSigma * 2.0).roundToInt() or 1).coerceAtLeast(3)
-        Imgproc.GaussianBlur(ch, illumination, Size(kSize.toDouble(), kSize.toDouble()), cfg.gaussianSigma)
+    // Reflectance = input / illumination
+    val reflectance = Mat()
+    Core.divide(lum, illumination, reflectance)
 
-        // Reflectance = input / illumination (per-pixel division)
-        val reflectance = Mat()
-        Core.divide(ch, illumination, reflectance)
-        Core.max(reflectance, Scalar(1e-6), reflectance)
-
-        // Compress illumination
-        val compressedIllum = Mat()
-        // Claude: a power curve compresses large-scale lighting; a plain scale cancels against the reflectance division
-        Core.pow(illumination, cfg.compression, compressedIllum)
-
-        // Recombine
-        val reconstructed = Mat()
-        Core.multiply(compressedIllum, reflectance, reconstructed)
-        Core.max(reconstructed, Scalar(0.0), reconstructed)
-        Core.min(reconstructed, Scalar(1.0), reconstructed)
-
-        // Gamma correction
-        Core.pow(reconstructed, cfg.gamma, reconstructed)
-        resultChannels.add(reconstructed)
-
-        illumination.release(); reflectance.release()
-        compressedIllum.release()
-    }
+    // Claude: a power curve compresses large-scale lighting; a plain scale cancels against the reflectance division
+    val newLum = Mat()
+    Core.pow(illumination, cfg.compression, newLum)
+    Core.multiply(newLum, reflectance, newLum)
+    Core.min(newLum, Scalar(1.0), newLum)
+    Core.pow(newLum, cfg.gamma, newLum)
 
     val result = Mat()
-    Core.merge(resultChannels, result)
+    recolor(merged, lum, newLum, 1.0, result)
 
     val out = Mat()
     result.convertTo(out, CvType.CV_8UC3, 255.0)
 
-    floatMats.forEach { it.release() }; merged.release()
-    channels.forEach { it.release() }; resultChannels.forEach { it.release() }
+    lum.release(); illumination.release(); reflectance.release(); newLum.release()
+    merged.release()
     result.release()
     return out
 }
@@ -585,28 +511,22 @@ fun saliencyWeightedFusion(
 ): Mat {
     Log.d(TAG, "Saliency-weighted fusion: ${mats.size} frames")
 
-    val floatMats = mats.map { m ->
-        val f = Mat(); m.convertTo(f, CvType.CV_32F, 1.0 / 255.0); f
-    }
-
-    // Compute per-frame saliency using frequency-tuned method
-    val saliencyMaps = floatMats.map { fm ->
+    // Claude: each frame is converted to float only while its weights are built, so all frames are never held as float
+    val weightMaps = mats.map { m ->
+        val fm = Mat(); m.convertTo(fm, CvType.CV_32F, 1.0 / 255.0)
         val gray = Mat(); Imgproc.cvtColor(fm, gray, Imgproc.COLOR_RGB2GRAY)
+
+        // Frequency-tuned saliency
         val blurred = Mat()
         val kSize = ((fm.rows() * 0.05).roundToInt() or 1).coerceIn(3, 101)
         Imgproc.GaussianBlur(gray, blurred, Size(kSize.toDouble(), kSize.toDouble()), 0.0)
         val saliency = Mat()
         Core.absdiff(gray, blurred, saliency)
         Core.normalize(saliency, saliency, 0.0, 1.0, Core.NORM_MINMAX)
-        gray.release(); blurred.release()
-        saliency
-    }
+        blurred.release()
 
-    // Build weight maps: Mertens weights + saliency boost
-    val h = floatMats[0].rows(); val w = floatMats[0].cols()
-    val weightMaps = floatMats.mapIndexed { idx, fm ->
+        // Mertens weights
         val contrast = Mat()
-        val gray = Mat(); Imgproc.cvtColor(fm, gray, Imgproc.COLOR_RGB2GRAY)
         val lap = Mat(); Imgproc.Laplacian(gray, lap, CvType.CV_32F)
         Core.absdiff(lap, Scalar.all(0.0), contrast)
 
@@ -640,39 +560,18 @@ fun saliencyWeightedFusion(
 
         // Saliency boost
         val boosted = Mat()
-        Core.addWeighted(weight, 1.0 - cfg.saliencyWeight, saliencyMaps[idx], cfg.saliencyWeight, 0.0, boosted)
+        Core.addWeighted(weight, 1.0 - cfg.saliencyWeight, saliency, cfg.saliencyWeight, 0.0, boosted)
         Core.max(boosted, Scalar(1e-6), boosted)
 
-        gray.release(); lap.release(); contrast.release()
+        fm.release(); gray.release(); saliency.release(); lap.release(); contrast.release()
         chans.forEach { it.release() }; mean.release(); satSq.release()
         sat.release(); exp.release(); expGray.release(); weight.release()
         boosted
     }
 
-    // Normalize weights across frames
-    val sumWeights = Mat(h, w, CvType.CV_32F, Scalar(0.0))
-    for (wm in weightMaps) Core.add(sumWeights, wm, sumWeights)
-
-    val result = Mat.zeros(h, w, CvType.CV_32FC3)
-    for ((idx, fm) in floatMats.withIndex()) {
-        val normWeight = Mat()
-        Core.divide(weightMaps[idx], sumWeights, normWeight)
-        val weighted = Mat()
-        val wChannels = listOf(normWeight, normWeight, normWeight)
-        val wMat = Mat()
-        Core.merge(wChannels, wMat)
-        Core.multiply(fm, wMat, weighted)
-        Core.add(result, weighted, result)
-        normWeight.release(); weighted.release(); wMat.release()
-    }
-
-    val out = Mat()
-    result.convertTo(out, CvType.CV_8UC3, 255.0)
-
-    floatMats.forEach { it.release() }
-    saliencyMaps.forEach { it.release() }
+    // Claude: blending through a pyramid keeps the noisy per-pixel weights from showing as blotches and seams
+    val out = pyramidBlend(mats, weightMaps, levels = 8)
     weightMaps.forEach { it.release() }
-    sumWeights.release(); result.release()
     return out
 }
 
@@ -710,6 +609,12 @@ fun applyArtisticEffect(
 
 /** Pixel radii from the UI are defined at 1024 px; scale them so previews and full-size results look alike. */
 private fun Mat.sizeScale(): Double = max(rows(), cols()) / 1024.0
+
+/**
+ * Returns how much smaller this image is than the 1024 px preview that pixel-sized settings were tuned on, at most
+ * `1`, so thumbnails look like the preview while full-size images keep today's (and today's speed of) filters.
+ */
+internal fun Mat.previewShrink(): Double = minOf(1.0, max(rows(), cols()) / 1024.0)
 
 private fun oddKernel(sigma: Double): Double = ((sigma * 6).toInt() or 1).coerceAtLeast(3).toDouble()
 
@@ -913,29 +818,23 @@ fun estimateNoiseModel(image: Mat): NoiseModel {
     val brightnessBins = IntArray(numBins) { 0 }
     val varianceBins = DoubleArray(numBins) { 0.0 }
 
+    // Claude: per 8×8 tile mean and variance, all in one pass: INTER_AREA at an exact factor is a box average
     val tileSize = 8
     val tilesX = w / tileSize; val tilesY = h / tileSize
-
-    for (ty in 0 until tilesY) {
-        for (tx in 0 until tilesX) {
-            val tile = Mat(gray, Rect(tx * tileSize, ty * tileSize, tileSize, tileSize))
-            val mean = Core.mean(tile)
-            val brightness = mean.`val`[0]
-            val bin = (brightness * (numBins - 1)).toInt().coerceIn(0, numBins - 1)
-
-            var variance = 0.0
-            val pixels = FloatArray(tileSize * tileSize)
-            tile.get(0, 0, pixels)
-            for (p in pixels) {
-                val d = p - brightness
-                variance += d * d
-            }
-            variance /= (tileSize * tileSize - 1)
-
-            brightnessBins[bin]++
-            varianceBins[bin] += variance
-            tile.release()
-        }
+    val tiles = Size(tilesX.toDouble(), tilesY.toDouble())
+    val x = Mat(); Mat(gray, Rect(0, 0, tilesX * tileSize, tilesY * tileSize)).convertTo(x, CvType.CV_32F)
+    val x2 = Mat(); Core.multiply(x, x, x2)
+    val mean = Mat(); Imgproc.resize(x, mean, tiles, 0.0, 0.0, Imgproc.INTER_AREA)
+    val meanSq = Mat(); Imgproc.resize(x2, meanSq, tiles, 0.0, 0.0, Imgproc.INTER_AREA)
+    val means = FloatArray(tilesX * tilesY); mean.get(0, 0, means)
+    val meanSqs = FloatArray(tilesX * tilesY); meanSq.get(0, 0, meanSqs)
+    x.release(); x2.release(); mean.release(); meanSq.release()
+    val n = tileSize * tileSize
+    for (i in means.indices) {
+        val brightness = means[i].toDouble()
+        val bin = (brightness * (numBins - 1)).toInt().coerceIn(0, numBins - 1)
+        brightnessBins[bin]++
+        varianceBins[bin] += max(0.0, meanSqs[i] - brightness * brightness) * n / (n - 1)
     }
 
     var sumW = 0.0; var sumWb = 0.0; var sumWv = 0.0
@@ -970,151 +869,105 @@ private fun estimateNoiseSigma(image: Mat): Double {
     return sqrt(model.noiseS * midBrightness + model.noiseO)
 }
 
-// ── 3. Laplacian Pyramid Merging ──────────────────────────────────────────
-// Multi-scale noise-aware fusion. Builds Gaussian/Laplacian pyramids for
-// each frame's luminance, merges at each level with noise-adaptive weights,
-// then reconstructs. This is PhotonCamera's core algorithm adapted for CPU.
+// ── 3. Noise-aware Laplacian Pyramid Fusion ─────────────────────────────
+// Exposure fusion through Laplacian pyramids that, beyond favouring well-exposed
+// pixels, prefers longer exposures: they hold more light, so their shadows are cleaner.
 
 data class PyramidMergeConfig(
-    val levels: Int = 5,
-    val downscale: Double = 2.0,
+    val levels: Int = 8,
+    /** How strongly longer (cleaner) exposures are preferred; `0` weighs frames by exposedness only. */
     val noiseStrength: Double = 1.0
 )
 
+/** Returns the fusion of [mats] as 8-bit RGB; [exposures] are their relative exposures, in the same order. */
 fun laplacianPyramidFusion(
     mats: List<Mat>,
+    exposures: List<Double>,
     config: PyramidMergeConfig = PyramidMergeConfig()
 ): Mat {
     if (mats.isEmpty()) return Mat()
     if (mats.size == 1) return mats[0].clone()
+    Log.d(TAG, "Laplacian pyramid fusion: ${mats.size} frames, noiseStrength=${config.noiseStrength}")
 
-    Log.d(TAG, "Laplacian pyramid fusion: ${mats.size} frames, ${config.levels} levels")
-
-    val numFrames = mats.size
-    val h = mats[0].rows(); val w = mats[0].cols()
-
-    // Convert all frames to float [0,1] and extract luminance
-    val luminances = mutableListOf<Mat>()
-    val colors = mutableListOf<Mat>()
-
-    for (mat in mats) {
-        val floatMat = Mat()
-        mat.convertTo(floatMat, CvType.CV_32F, 1.0 / 255.0)
-        colors.add(floatMat)
-
-        val lum = Mat()
-        Imgproc.cvtColor(floatMat, lum, Imgproc.COLOR_RGB2GRAY)
-        luminances.add(lum)
+    val longest = exposures.max()
+    val weights = mats.mapIndexed { i, m ->
+        // Claude: shot-noise SNR grows with the square root of the light gathered
+        wellExposedness(m).also { Core.multiply(it, Scalar(Math.pow(exposures[i] / longest, config.noiseStrength / 2)), it) }
     }
+    val out = pyramidBlend(mats, weights, config.levels)
+    weights.forEach { it.release() }
+    return out
+}
 
-    // Estimate noise model from first frame
-    val noiseModel = estimateNoiseModel(luminances[0])
-    val noiseLevel = sqrt(noiseModel.noiseS * 0.5 + noiseModel.noiseO) * config.noiseStrength
-    val baseNoiseS = max(noiseModel.noiseS, 1e-6)
-    val baseNoiseO = max(noiseModel.noiseO, 1e-6)
+/** Returns per-pixel weights (CV_32F) peaking where the 8-bit RGB [rgb] is mid-grey, as in Mertens fusion. */
+private fun wellExposedness(rgb: Mat): Mat {
+    val gray = Mat()
+    Imgproc.cvtColor(rgb, gray, Imgproc.COLOR_RGB2GRAY)
+    val w = Mat()
+    gray.convertTo(w, CvType.CV_32F, 1.0 / 255.0)
+    gray.release()
+    Core.subtract(w, Scalar(0.5), w)
+    Core.multiply(w, w, w, -1.0 / (2 * 0.2 * 0.2))
+    Core.exp(w, w)
+    return w
+}
 
-    // Build pyramids for all frames
-    val pyramids = luminances.map { buildLaplacianPyramid(it, config.levels) }
+/**
+ * Returns 8-bit RGB [images] blended by per-pixel [weights] (CV_32F, any scale) as 8-bit RGB.
+ *
+ * Blending happens per Laplacian pyramid level, with the weights smoothed to match, so sharp weight changes
+ * don't show as seams. [smooth], when given, filters each level before its detail is taken.
+ */
+private fun pyramidBlend(images: List<Mat>, weights: List<Mat>, levels: Int, smooth: ((Mat) -> Mat)? = null): Mat {
+    val minSide = min(images[0].rows(), images[0].cols())
+    val depth = levels.coerceIn(1, max(1, (ln(minSide / 8.0) / ln(2.0)).toInt()))
+    val sum = Mat.zeros(weights[0].size(), CvType.CV_32F)
+    for (w in weights) Core.add(sum, w, sum)
+    Core.add(sum, Scalar(1e-12), sum)
 
-    // Merge at each pyramid level
-    val mergedLaplace = mutableListOf<Mat>()
-    for (level in 0 until config.levels) {
-        val merged = Mat()
-        val firstLap = pyramids[0].laplace[level]
-
-        // Start with first frame's Laplacian
-        firstLap.copyTo(merged)
-
-        // Merge subsequent frames with noise-aware weighting
-        // Pre-allocate a ones Mat for this level (reused across frames)
-        val onesLevel = Mat.ones(firstLap.size(), firstLap.type())
-
-        for (f in 1 until numFrames) {
-            // Clone: do NOT mutate or release the pyramid's stored Laplacian
-            val currentLap = pyramids[f].laplace[level].clone()
-            val currentGauss = pyramids[f].gauss[level + 1]
-            val refGauss = pyramids[0].gauss[level + 1]
-
-            // Per-pixel noise-aware blend weight:
-            // Large diff → pixel is a ghost candidate → low weight for new frame
-            // Small diff → frames agree → higher blend weight 1/(f+1)
-            val diff = Mat()
-            Core.absdiff(currentGauss, refGauss, diff)
-
-            val noiseThreshold = baseNoiseS * 0.5 + baseNoiseO
-            // Normalize: 0 when diff=0, 1 when diff >= 2*noiseThreshold
-            val ghostWeight = Mat()
-            Core.divide(diff, Scalar(noiseThreshold * 2.0), ghostWeight)
-            Core.min(ghostWeight, Scalar(1.0), ghostWeight)
-
-            // blendWeight = (1 - ghostWeight) * blendFactor → ghost pixels get weight 0
-            val blendFactor = 1.0 / (f + 1)
-            val contribution = Mat()
-            Core.subtract(onesLevel, ghostWeight, contribution)
-            Core.multiply(contribution, Scalar(blendFactor), contribution)
-
-            // Claude: merged = merged*(1-w) + lap*w with per-pixel w, so ghost pixels keep the running result unchanged
-            val keep = Mat()
-            Core.subtract(onesLevel, contribution, keep)
-            Core.multiply(currentLap, contribution, currentLap)
-            Core.multiply(merged, keep, merged)
-            Core.add(merged, currentLap, merged)
-            keep.release()
-
-            diff.release(); ghostWeight.release(); contribution.release()
-            currentLap.release()
+    var blended: List<Mat>? = null
+    for ((img, weight) in images.zip(weights)) {
+        val w = Mat(); Core.divide(weight, sum, w)
+        // Claude: only this frame is float at a time, and its weights stay single channel
+        val gauss = mutableListOf(Mat().also { img.convertTo(it, CvType.CV_32F, 1.0 / 255.0) })
+        val wGauss = mutableListOf(w)
+        for (i in 1..depth) {
+            gauss.add(Mat().also { Imgproc.pyrDown(gauss[i - 1], it) })
+            wGauss.add(Mat().also { Imgproc.pyrDown(wGauss[i - 1], it) })
         }
-
-        onesLevel.release()
-        mergedLaplace.add(merged)
-    }
-
-    // Reconstruct from merged Laplacian pyramid
-    var recon = pyramids[0].gauss[config.levels].clone()
-    for (level in config.levels - 1 downTo 0) {
-        val up = Mat()
-        Imgproc.pyrUp(recon, up, pyramids[0].gauss[level].size())
-        val reconstructed = Mat()
-        Core.add(up, mergedLaplace[level], reconstructed)
-        recon.release()
-        recon = reconstructed
-        up.release()
-    }
-
-    // Apply merged luminance back to first frame's color
-    val firstColor = colors[0]
-    val colorLum = Mat()
-    Imgproc.cvtColor(firstColor, colorLum, Imgproc.COLOR_RGB2GRAY)
-
-    val ratio = Mat()
-    Core.divide(recon, colorLum, ratio)
-
-    val result = Mat()
-    val channels = mutableListOf<Mat>()
-    Core.split(firstColor, channels)
-    for (ch in channels) {
-        Core.multiply(ch, ratio, ch)
-        Core.max(ch, Scalar(0.0), ch)
-        Core.min(ch, Scalar(1.0), ch)
-    }
-    Core.merge(channels, result)
-
-    // Convert to 8-bit
-    val result8 = Mat()
-    result.convertTo(result8, CvType.CV_8UC3, 255.0)
-
-    // Cleanup
-    luminances.forEach { it.release() }
-    colors.forEach { it.release() }
-    pyramids.forEach { (gauss, laplace) ->
+        // Claude: detail levels plus the coarsest Gaussian level as the base
+        val levelsOut = (0 until depth).map { i ->
+            val up = Mat(); Imgproc.pyrUp(gauss[i + 1], up, gauss[i].size())
+            val src = smooth?.invoke(gauss[i]) ?: gauss[i]
+            val lap = Mat(); Core.subtract(src, up, lap)
+            if (src !== gauss[i]) src.release()
+            up.release()
+            lap
+        } + gauss[depth].clone()
         gauss.forEach { it.release() }
-        laplace.forEach { it.release() }
+        for (i in levelsOut.indices) {
+            val w3 = Mat(); Imgproc.cvtColor(wGauss[i], w3, Imgproc.COLOR_GRAY2RGB)
+            Core.multiply(levelsOut[i], w3, levelsOut[i])
+            w3.release()
+        }
+        wGauss.forEach { it.release() }
+        blended = blended?.also { acc -> for (i in acc.indices) { Core.add(acc[i], levelsOut[i], acc[i]); levelsOut[i].release() } }
+            ?: levelsOut
     }
-    mergedLaplace.forEach { it.release() }
-    recon.release(); colorLum.release(); ratio.release()
-    channels.forEach { it.release() }; result.release()
+    sum.release()
 
-    return result8
+    val pyr = blended!!
+    var recon = pyr[depth]
+    for (i in depth - 1 downTo 0) {
+        val up = Mat(); Imgproc.pyrUp(recon, up, pyr[i].size())
+        Core.add(up, pyr[i], up)
+        recon.release(); pyr[i].release()
+        recon = up
+    }
+    val out = Mat()
+    recon.convertTo(out, CvType.CV_8UC3, 255.0)
+    recon.release()
+    return out
 }
 
 private data class Pyramid(val gauss: List<Mat>, val laplace: List<Mat>)
@@ -1151,68 +1004,56 @@ data class CACorrectionConfig(
 )
 
 fun correctChromaticAberration(
-    bgr: Mat,
+    rgb: Mat,
     config: CACorrectionConfig = CACorrectionConfig()
 ): Mat {
-    val h = bgr.rows(); val w = bgr.cols()
+    val h = rgb.rows(); val w = rgb.cols()
     val cx = w / 2.0; val cy = h / 2.0
     val maxR = sqrt(cx * cx + cy * cy)
 
-    val result = Mat()
-    bgr.copyTo(result)
-
     val channels = mutableListOf<Mat>()
-    Core.split(result, channels)
-    val b = channels[0]; val g = channels[1]; val r = channels[2]
+    Core.split(rgb, channels)
 
-    val mapX = Mat(h, w, CvType.CV_32F)
-    val mapY = Mat(h, w, CvType.CV_32F)
-
-    val bScale = 1.0 + 0.005 * config.strength
-    val rScale = 1.0 - 0.005 * config.strength
-
-    val xData = FloatArray(w * h)
-    val yData = FloatArray(w * h)
-    var idx = 0
-    for (y in 0 until h) {
-        for (x in 0 until w) {
-            val dx = x - cx; val dy = y - cy
-            val dist = sqrt(dx * dx + dy * dy) / maxR
-            val scale = 1.0 + (bScale - 1.0) * dist
-            val srcX = cx + dx / scale; val srcY = cy + dy / scale
-            xData[idx] = srcX.toFloat()
-            yData[idx] = srcY.toFloat()
-            idx++
-        }
+    /** Returns [channel] magnified about the centre by [edgeScale] at the corners, fading to none at the centre. */
+    fun rescaleRadially(channel: Mat, edgeScale: Double) = remapSmoothly(channel, Core.BORDER_REPLICATE) { x, y, out ->
+        val dx = x - cx; val dy = y - cy
+        val scale = 1.0 + (edgeScale - 1.0) * sqrt(dx * dx + dy * dy) / maxR
+        out[0] = cx + dx / scale; out[1] = cy + dy / scale
     }
-    mapX.put(0, 0, xData); mapY.put(0, 0, yData)
+    val rCorrected = rescaleRadially(channels[0], 1.0 - 0.005 * config.strength)
+    val bCorrected = rescaleRadially(channels[2], 1.0 + 0.005 * config.strength)
 
-    val bCorrected = Mat()
-    Imgproc.remap(b, bCorrected, mapX, mapY, Imgproc.INTER_LINEAR, Core.BORDER_REPLICATE)
-
-    idx = 0
-    for (y in 0 until h) {
-        for (x in 0 until w) {
-            val dx = x - cx; val dy = y - cy
-            val dist = sqrt(dx * dx + dy * dy) / maxR
-            val scale = 1.0 + (rScale - 1.0) * dist
-            val srcX = cx + dx / scale; val srcY = cy + dy / scale
-            xData[idx] = srcX.toFloat()
-            yData[idx] = srcY.toFloat()
-            idx++
-        }
-    }
-    mapX.put(0, 0, xData); mapY.put(0, 0, yData)
-
-    val rCorrected = Mat()
-    Imgproc.remap(r, rCorrected, mapX, mapY, Imgproc.INTER_LINEAR, Core.BORDER_REPLICATE)
-
-    Core.merge(listOf(bCorrected, g, rCorrected), result)
-
-    mapX.release(); mapY.release()
+    val result = Mat()
+    Core.merge(listOf(rCorrected, channels[1], bCorrected), result)
     channels.forEach { it.release() }
-    bCorrected.release(); rCorrected.release()
+    rCorrected.release(); bCorrected.release()
+    return result
+}
 
+/**
+ * Returns [src] remapped so each output pixel (x, y) samples [src] at the point [sourceOf] writes into its `out`.
+ *
+ * [sourceOf] is only evaluated on a grid 8× coarser than [src] and interpolated in between, which is exact for
+ * smooth distortions and keeps the tables off the Java heap.
+ */
+private fun remapSmoothly(src: Mat, border: Int, sourceOf: (x: Double, y: Double, out: DoubleArray) -> Unit): Mat {
+    val h = src.rows(); val w = src.cols()
+    val cw = max(2, w / 8); val ch = max(2, h / 8)
+    val xs = FloatArray(cw * ch); val ys = FloatArray(cw * ch)
+    val out = DoubleArray(2)
+    for (j in 0 until ch) for (i in 0 until cw) {
+        // Claude: the full-size pixel a coarse cell centre lands on under resize's pixel-centre convention
+        sourceOf((i + 0.5) * w / cw - 0.5, (j + 0.5) * h / ch - 0.5, out)
+        xs[j * cw + i] = out[0].toFloat(); ys[j * cw + i] = out[1].toFloat()
+    }
+    val coarseX = Mat(ch, cw, CvType.CV_32F); coarseX.put(0, 0, xs)
+    val coarseY = Mat(ch, cw, CvType.CV_32F); coarseY.put(0, 0, ys)
+    val mapX = Mat(); Imgproc.resize(coarseX, mapX, src.size(), 0.0, 0.0, Imgproc.INTER_LINEAR)
+    val mapY = Mat(); Imgproc.resize(coarseY, mapY, src.size(), 0.0, 0.0, Imgproc.INTER_LINEAR)
+    coarseX.release(); coarseY.release()
+    val result = Mat()
+    Imgproc.remap(src, result, mapX, mapY, Imgproc.INTER_LINEAR, border)
+    mapX.release(); mapY.release()
     return result
 }
 
@@ -1236,6 +1077,7 @@ fun bilateralDenoise(
     Imgproc.bilateralFilter(lum, denoised, filterRadius, sigmaColor / 255.0, sigmaSpace)
 
     val ratio = Mat()
+    Core.max(lum, Scalar(1e-6), lum)
     Core.divide(denoised, lum, ratio)
 
     val result = Mat()
@@ -1294,6 +1136,7 @@ fun contrastLimitedSharpening(
 
     val result = Mat()
     val ratio = Mat()
+    Core.max(lum, Scalar(1e-6), lum)
     Core.divide(sharpened, lum, ratio)
 
     val channels = mutableListOf<Mat>()
@@ -1339,6 +1182,7 @@ fun smartNoiseReduction(
     Imgproc.cvtColor(denoised, denoisedLum, Imgproc.COLOR_RGB2GRAY)
 
     val ratio = Mat()
+    Core.max(lum, Scalar(1e-6), lum)
     Core.divide(denoisedLum, lum, ratio)
 
     val result = Mat()
@@ -1373,9 +1217,6 @@ fun correctLensDistortion(
     val cx = w / 2.0; val cy = h / 2.0
     val maxR = sqrt(cx * cx + cy * cy)
 
-    val mapX = Mat(h, w, CvType.CV_32F)
-    val mapY = Mat(h, w, CvType.CV_32F)
-
     // Claude: zoom in just enough that no output pixel samples outside the source,
     // otherwise the border shows up as curved seams along the edges.
     val zoom = (0..20).maxOf { i ->
@@ -1383,45 +1224,28 @@ fun correctLensDistortion(
         1.0 / (1.0 + config.k1 * r2 + config.k2 * r2 * r2)
     }.coerceAtLeast(1.0)
 
-    val xData = FloatArray(w * h)
-    val yData = FloatArray(w * h)
-    var idx = 0
-    for (y in 0 until h) {
-        for (x in 0 until w) {
-            val dx = (x - cx) / maxR; val dy = (y - cy) / maxR
-            val r2 = dx * dx + dy * dy
-            val radial = 1.0 + config.k1 * r2 + config.k2 * r2 * r2
-            val srcX = cx + dx * maxR / (radial * zoom)
-            val srcY = cy + dy * maxR / (radial * zoom)
-            xData[idx] = srcX.toFloat()
-            yData[idx] = srcY.toFloat()
-            idx++
-        }
+    return remapSmoothly(bgr, Core.BORDER_REFLECT) { x, y, out ->
+        val dx = (x - cx) / maxR; val dy = (y - cy) / maxR
+        val r2 = dx * dx + dy * dy
+        val radial = 1.0 + config.k1 * r2 + config.k2 * r2 * r2
+        out[0] = cx + dx * maxR / (radial * zoom)
+        out[1] = cy + dy * maxR / (radial * zoom)
     }
-    mapX.put(0, 0, xData); mapY.put(0, 0, yData)
-
-    val result = Mat()
-    Imgproc.remap(bgr, result, mapX, mapY, Imgproc.INTER_LINEAR, Core.BORDER_REFLECT)
-
-    mapX.release(); mapY.release()
-    return result
 }
 
 // ── 9. Smart Frame Selection (lightweight gyro proxy) ────────────────────
-// Ranks frames by sharpness (Laplacian variance) and keeps the best N.
+// Drops frames clearly blurrier (lower Laplacian variance) than another frame of the same exposure.
 // This is a CPU-based approximation of PhotonCamera's gyro-based
 // unlucky frame rejection.
 
-fun selectSharpestFrames(
-    mats: List<Mat>,
-    keepFraction: Double = 0.75
-): List<Mat> {
-    if (mats.size <= 2) return mats
-
-    data class ScoredFrame(val index: Int, val sharpness: Double)
-    val scored = mutableListOf<ScoredFrame>()
-
-    mats.forEachIndexed { idx, mat ->
+/**
+ * Returns [mats] without the frames that are under 75 % as sharp as a frame of similar exposure (within half a stop,
+ * by [exposures]).
+ *
+ * The sharpest frame of each exposure is always kept, so a bracket never loses its darkest or brightest exposure.
+ */
+fun selectSharpestFrames(mats: List<Mat>, exposures: List<Double>): List<Mat> {
+    val sharpness = mats.map { mat ->
         val gray = Mat()
         if (mat.channels() > 1) {
             Imgproc.cvtColor(mat, gray, Imgproc.COLOR_RGB2GRAY)
@@ -1433,19 +1257,18 @@ fun selectSharpestFrames(
         val mean = MatOfDouble()
         val stddev = MatOfDouble()
         Core.meanStdDev(lap, mean, stddev)
-        // Claude: Laplacian energy scales with brightness, so divide it out or dark/bright brackets always lose
+        // Claude: Laplacian energy scales with brightness, so divide it out
         val brightness = Core.mean(gray).`val`[0].coerceAtLeast(1.0)
-        val sharpness = (stddev.toArray().firstOrNull() ?: 0.0) / brightness
+        val score = (stddev.toArray().firstOrNull() ?: 0.0) / brightness
         gray.release(); lap.release(); mean.release(); stddev.release()
-        scored.add(ScoredFrame(idx, sharpness))
+        score
     }
-
-    val keepCount = max(2, (mats.size * keepFraction).toInt())
-    val sorted = scored.sortedByDescending { it.sharpness }
-    val keepIndices = sorted.take(keepCount).map { it.index }.toSet()
-
-    Log.d(TAG, "Smart frame selection: ${mats.size}→$keepCount frames")
-    return mats.filterIndexed { idx, _ -> idx in keepIndices }
+    val kept = mats.indices.filter { i ->
+        val best = mats.indices.filter { j -> abs(log2(exposures[j] / exposures[i])) < 0.5 }.maxOf { sharpness[it] }
+        sharpness[i] >= 0.75 * best
+    }
+    Log.d(TAG, "Smart frame selection: ${mats.size}→${kept.size} frames")
+    return kept.map { mats[it] }
 }
 
 // ── 10. Wavelet Denoising (DCT-based frequency attenuation) ──────────────
@@ -1482,6 +1305,7 @@ fun waveletDenoise(
     }
 
     val ratio = Mat()
+    Core.max(lum, Scalar(1e-6), lum)
     Core.divide(recon, lum, ratio)
 
     val result = Mat()

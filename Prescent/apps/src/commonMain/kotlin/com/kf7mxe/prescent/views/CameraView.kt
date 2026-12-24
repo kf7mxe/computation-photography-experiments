@@ -22,6 +22,7 @@ expect fun ElementWriter.cameraView(
     isSpatial: Signal<Boolean> = Signal(false),
     spatialCaptureTrigger: Signal<Int> = Signal(0),
     onSpatialCaptured: ((List<String>) -> Unit)? = null,
+    spatialHint: Signal<String?> = Signal(null),
     isSphere3d: Signal<Boolean> = Signal(false),
     sphere3dTrigger: Signal<Int> = Signal(0),
     sphere3dProgress: Signal<Float> = Signal(0f),
@@ -34,6 +35,9 @@ expect fun ElementWriter.cameraView(
     sphereFov: Signal<Pair<Float, Float>> = Signal(60f to 45f),
     sphereAutoCapture: Signal<Boolean> = Signal(false),
     sphereGhostFrames: Signal<List<SphereGhostFrame>> = Signal(emptyList()),
+    nightSky: NightSkyCapture? = null,
+    extra: ExtraCapture? = null,
+    photo: PhotoOptions? = null,
     isQuadBayer: Signal<Boolean> = Signal(false),
     quadBayerFrameCount: Signal<Int> = Signal(3),
     quadBayerAlgorithm: Signal<QuadBayerAlgorithm> = Signal(QuadBayerAlgorithm.FULL_REMOSAIC),
@@ -42,5 +46,41 @@ expect fun ElementWriter.cameraView(
     quadBayerPipeToNightSight: Signal<Boolean> = Signal(false),
     quadBayerSaveDng: Signal<Boolean> = Signal(false),
     quadBayerSmartSelection: Signal<Boolean> = Signal(false),
-    onQuadBayerCaptured: ((List<String>) -> Unit)? = null
+    onQuadBayerCaptured: ((List<String>) -> Unit)? = null,
+    pro: ProControls? = null,
+    timelapse: TimelapseCapture? = null,
+    photoRaw: Signal<Boolean> = Signal(false),
 )
+
+/** The latest short notice from the camera, such as a failed capture; the camera page shows it briefly as a banner. */
+val cameraMessage = Signal<String?>(null)
+
+/** How far the current multi-shot capture has got, from `0` to `1`, or `null` when none is running. */
+val captureProgress = Signal<Float?>(null)
+
+/** Exposure compensation the user picked after tapping to focus, in EV; multi-shot modes bracket around it. */
+val exposureBias = Signal(0f)
+
+/** Whether the exposure slider is showing; the camera shows it after a tap to focus. */
+val exposureSliderShown = Signal(false)
+
+/** Counts presses of the phone's volume buttons while the camera is open, which take a photo like the shutter. */
+val volumeShutterPresses = Signal(0)
+
+/** Whether the rule-of-thirds grid and level are drawn over the preview. */
+val showGrid = Signal(false)
+
+/** Whether the user refused camera access. */
+val cameraDenied = Signal(false)
+
+/** Counts requests to ask for camera access again, from the camera page's "Allow camera" button. */
+val cameraPermissionRetries = Signal(0)
+
+/** Photos still being processed in the background, across all modes. */
+val backgroundJobs = Signal(0)
+
+/** Whether the live histogram is drawn over the preview. */
+val showHistogram = Signal(false)
+
+/** Whether over-exposed areas of the preview are striped. */
+val showZebras = Signal(false)

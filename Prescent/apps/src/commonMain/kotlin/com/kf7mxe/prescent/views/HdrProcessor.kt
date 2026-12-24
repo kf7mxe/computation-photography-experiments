@@ -1,13 +1,17 @@
 package com.kf7mxe.prescent.views
 
+import kotlinx.serialization.Serializable
+
 // All tuning knobs for processHdr; maxSize (full-size vs preview) stays a separate argument.
+@Serializable
 data class HdrSettings(
     val algorithm: String,
     val alignment: String,
     val contrastWeight: Float = 1.0f,
     val saturationWeight: Float = 1.0f,
     val exposureWeight: Float = 0.0f,
-    val gamma: Float = 1.0f,
+    /** Display gamma the radiance-map tone mappers (Reinhard, Drago, Mantiuk, Fattal, iCam06, Durand, Hybrid) encode with; fusion algorithms ignore it. */
+    val gamma: Float = 2.2f,
     val intensity: Float = 0.0f,
     val lightAdaptation: Float = 0.0f,
     val colorAdaptation: Float = 0.0f,
@@ -24,6 +28,8 @@ data class HdrSettings(
     val pyramidNoiseStrength: Float = 1.0f,
     // Pre-processing per-frame
     val enableHotPixelFix: Boolean = false,
+    /** Undoes each frame's shake from the gyroscope trace saved next to it, when there is one. */
+    val enableShakeFix: Boolean = true,
     val enableCACorrection: Boolean = false,
     val enableLensCorrection: Boolean = false,
     // Post-processing on result
@@ -57,3 +63,16 @@ expect suspend fun processHdr(
     settings: HdrSettings,
     maxSize: Int = 0,
 ): String?
+
+/**
+ * Renders [images] with each of [algorithms] (the rest of [settings] shared) at up to [maxSize] pixels, doing the
+ * decode and alignment work only once, and reports each result's file path, or `null` on failure, to [onResult]
+ * as it finishes.
+ */
+expect suspend fun previewHdrAlgorithms(
+    images: List<String>,
+    settings: HdrSettings,
+    maxSize: Int,
+    algorithms: List<String>,
+    onResult: (algorithm: String, path: String?) -> Unit,
+)

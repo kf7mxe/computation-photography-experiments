@@ -12,6 +12,7 @@ import com.lightningkite.kiteui.views.AndroidAppContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlin.coroutines.coroutineContext
@@ -99,11 +100,13 @@ actual suspend fun processPhotoSphere(
                 good.map { exifRotations[it] },
                 fovDeg,
                 isPreview,
-                parallaxCorrection
+                parallaxCorrection,
+                images[good.first()],
+                job,
             )
         } else {
             val mats = good.mapNotNull { loadMat(images[it]) }
-            try { processHomographyFallback(mats, isPreview) } finally { mats.forEach { it.release() } }
+            try { processHomographyFallback(mats, isPreview, images[good.first()]) } finally { mats.forEach { it.release() } }
         }
     } catch (e: CancellationException) {
         throw e
@@ -120,10 +123,12 @@ private fun processSphereOrientations(
     exifRotations: List<Int>,
     hfovDeg: Double,
     isPreview: Boolean,
-    parallaxCorrection: Boolean
+    parallaxCorrection: Boolean,
+    source: String,
+    job: Job,
 ): String? {
     Log.d("PhotoSphere", "Using gyroscope orientations for spherical projection")
-    val stitched = stitchEquirect(frameCount, loadFrame, orientations, exifRotations, hfovDeg, isPreview, parallaxCorrection) ?: return null
+    val stitched = stitchEquirect(frameCount, loadFrame, orientations, exifRotations, hfovDeg, isPreview, parallaxCorrection, job) ?: return null
     val eqW = stitched.rgba.cols(); val eqH = stitched.rgba.rows()
 
     // Claude: drop the empty rows above/below the covered band; the XMP below tells viewers where it sits
@@ -143,7 +148,7 @@ private fun processSphereOrientations(
     // viewer both rely on it to treat the file as a sphere and place the cropped band.
     val withXmp = withPhotoSphereXmp(jpeg, eqW, eqH, stitched.coveredTop, coveredH, orientations.firstOrNull()?.azimuth ?: 0f)
     // "PANO_" is the prefix Google's own camera uses for panoramas
-    val savedPath = saveOutputImage(withXmp, "PANO_${System.currentTimeMillis()}.jpg", isPreview)
+    val savedPath = saveOutputImage(withXmp, "PANO_${System.currentTimeMillis()}.jpg", isPreview, source)
 
     Log.d("PhotoSphere", "Equirectangular complete: $savedPath")
     return savedPath
@@ -160,6 +165,7 @@ internal class StitchedSphere(val rgba: Mat, val coveredTop: Int, val coveredBot
  * returns is released here, so only one frame is in memory at a time.
  *
  * Headings are relative to the first frame, which keeps its gyro rotation; the others are refined from their overlaps.
+ * Throws [CancellationException] soon after [job] is cancelled.
  */
 internal fun stitchEquirect(
     frameCount: Int,
@@ -168,7 +174,8 @@ internal fun stitchEquirect(
     exifRotations: List<Int>,
     hfovDeg: Double,
     isPreview: Boolean,
-    parallaxCorrection: Boolean
+    parallaxCorrection: Boolean,
+    job: Job,
 ): StitchedSphere? {
 
     val first = loadFrame(0)
@@ -223,204 +230,216 @@ internal fun stitchEquirect(
     val seamStart = System.currentTimeMillis()
     // Claude: fixed size; a 1024-wide grid took ~23 s on a Pixel 6 for no visible gain, the blend hides the 8 px steps
     val gridW = 512; val gridH = gridW / 2
-    val seams = findSeams(SphereGrid(gridW, axes, f, sensorW, sensorH, exifRotations, gains, thumbList))
+    val seams = findSeams(SphereGrid(gridW, axes, f, sensorW, sensorH, exifRotations, gains, thumbList), job)
     Log.d("PhotoSphere", "Seams: ${System.currentTimeMillis() - seamStart} ms")
     // Claude: finer than the seam grid, since the offsets it measures are only a few cells at this size
     val shiftGridW = 1024
     val shifts = if (parallaxCorrection) {
         val parallaxStart = System.currentTimeMillis()
-        findParallaxShifts(SphereGrid(shiftGridW, axes, f, sensorW, sensorH, exifRotations, gains, thumbList), seams, gridW)
+        findParallaxShifts(SphereGrid(shiftGridW, axes, f, sensorW, sensorH, exifRotations, gains, thumbList), seams, gridW, job)
             .also { Log.d("PhotoSphere", "Parallax: ${System.currentTimeMillis() - parallaxStart} ms") }
     } else List<ParallaxShift?>(frameCount) { null }
 
-    // Pass 1: every output pixel comes from a single frame. Averaging overlapping frames turns any misalignment
-    // (parallax, people moving) into a see-through ghost; one frame per pixel leaves a seam instead, which the
-    // multi-band blend below hides. The seam finder picks the frame; where its low-resolution choice doesn't reach
-    // a pixel, the frame the pixel is most central in is used.
-    val label = run {
-        val label = ByteArray(eqH * eqW) { -1 }
-        val best = FloatArray(eqH * eqW)
-        val fromSeams = BooleanArray(eqH * eqW)
+    // Claude: these are released in finally as well, so a cancelled or failed run doesn't strand hundreds of MB of native memory
+    val lapAcc = ArrayList<Mat>(); val maskAcc = ArrayList<Mat>()
+    try {
+        // Pass 1: every output pixel comes from a single frame. Averaging overlapping frames turns any misalignment
+        // (parallax, people moving) into a see-through ghost; one frame per pixel leaves a seam instead, which the
+        // multi-band blend below hides. The seam finder picks the frame; where its low-resolution choice doesn't reach
+        // a pixel, the frame the pixel is most central in is used.
+        val label = run {
+            // Claude: Short, not Byte, so captures of 128 frames or more keep their later frames
+            val label = ShortArray(eqH * eqW) { -1 }
+            val best = FloatArray(eqH * eqW)
+            val fromSeams = BooleanArray(eqH * eqW)
+            for (i in 0 until frameCount) {
+                job.ensureActive()
+                val m = axes[i]
+                for (row in 0 until eqH) {
+                    val cl = cosLat[row]; val py = sinLat[row]
+                    val seamRow = row * gridH / eqH * gridW
+                    for (col in 0 until eqW) {
+                        val px = sinLon[col] * cl; val pz = cosLon[col] * cl
+                        val camZ = px * m[6] + py * m[7] + pz * m[8]
+                        if (camZ <= 0.001) continue
+                        val u = f * (px * m[0] + py * m[1] + pz * m[2]) / camZ + cx_s
+                        val v = f * (px * m[3] + py * m[4] + pz * m[5]) / camZ + cy_s
+                        if (u < 0 || u >= sensorW - 1 || v < 0 || v >= sensorH - 1) continue
+                        val w = ((1.0 - abs(u - cx_s) / cx_s) * (1.0 - abs(v - cy_s) / cy_s)).toFloat()
+                        val k = row * eqW + col
+                        if (seams[seamRow + col * gridW / eqW] == i) { label[k] = i.toShort(); fromSeams[k] = true }
+                        else if (!fromSeams[k] && w > best[k]) { best[k] = w; label[k] = i.toShort() }
+                    }
+                }
+            }
+            label
+        }
+
+        // Bounding box of each frame's pixels, so pass 2 only works where the frame is used.
+        val minRow = IntArray(frameCount) { eqH }; val maxRow = IntArray(frameCount) { -1 }
+        val minCol = IntArray(frameCount) { eqW }; val maxCol = IntArray(frameCount) { -1 }
+        for (row in 0 until eqH) for (col in 0 until eqW) {
+            val l = label[row * eqW + col].toInt()
+            if (l < 0) continue
+            if (row < minRow[l]) minRow[l] = row
+            if (row > maxRow[l]) maxRow[l] = row
+            if (col < minCol[l]) minCol[l] = col
+            if (col > maxCol[l]) maxCol[l] = col
+        }
+
+        // Pass 2: multi-band blend (Burt & Adelson). Fine detail switches sharply at the seam, broad brightness and
+        // colour blend over a wide band, so seams don't show as edges or exposure steps.
+        lapAcc += (0..levels).map { Mat(eqH shr it, eqW shr it, CvType.CV_32FC3, Scalar(0.0, 0.0, 0.0)) }
+        maskAcc += (0..levels).map { Mat(eqH shr it, eqW shr it, CvType.CV_32F, Scalar(0.0)) }
+        val margin = block * 4
         for (i in 0 until frameCount) {
+            job.ensureActive()
+            if (maxRow[i] < 0) continue
+            val x0 = (minCol[i] - margin).coerceAtLeast(0) / block * block
+            val y0 = (minRow[i] - margin).coerceAtLeast(0) / block * block
+            val x1 = minOf(eqW, (maxCol[i] + 1 + margin + block - 1) / block * block)
+            val y1 = minOf(eqH, (maxRow[i] + 1 + margin + block - 1) / block * block)
+            val w = x1 - x0; val h = y1 - y0
+            val mapXData = FloatArray(w * h); val mapYData = FloatArray(w * h); val maskData = FloatArray(w * h)
+            val exifRot = exifRotations.getOrElse(i) { ExifInterface.ORIENTATION_NORMAL }
             val m = axes[i]
-            for (row in 0 until eqH) {
+            var pIdx = 0
+            for (row in y0 until y1) {
                 val cl = cosLat[row]; val py = sinLat[row]
-                val seamRow = row * gridH / eqH * gridW
-                for (col in 0 until eqW) {
+                for (col in x0 until x1) {
                     val px = sinLon[col] * cl; val pz = cosLon[col] * cl
                     val camZ = px * m[6] + py * m[7] + pz * m[8]
-                    if (camZ <= 0.001) continue
-                    val u = f * (px * m[0] + py * m[1] + pz * m[2]) / camZ + cx_s
-                    val v = f * (px * m[3] + py * m[4] + pz * m[5]) / camZ + cy_s
-                    if (u < 0 || u >= sensorW - 1 || v < 0 || v >= sensorH - 1) continue
-                    val w = ((1.0 - abs(u - cx_s) / cx_s) * (1.0 - abs(v - cy_s) / cy_s)).toFloat()
-                    val k = row * eqW + col
-                    if (seams[seamRow + col * gridW / eqW] == i) { label[k] = i.toByte(); fromSeams[k] = true }
-                    else if (!fromSeams[k] && w > best[k]) { best[k] = w; label[k] = i.toByte() }
-                }
-            }
-        }
-        label
-    }
-
-    // Bounding box of each frame's pixels, so pass 2 only works where the frame is used.
-    val minRow = IntArray(frameCount) { eqH }; val maxRow = IntArray(frameCount) { -1 }
-    val minCol = IntArray(frameCount) { eqW }; val maxCol = IntArray(frameCount) { -1 }
-    for (row in 0 until eqH) for (col in 0 until eqW) {
-        val l = label[row * eqW + col].toInt()
-        if (l < 0) continue
-        if (row < minRow[l]) minRow[l] = row
-        if (row > maxRow[l]) maxRow[l] = row
-        if (col < minCol[l]) minCol[l] = col
-        if (col > maxCol[l]) maxCol[l] = col
-    }
-
-    // Pass 2: multi-band blend (Burt & Adelson). Fine detail switches sharply at the seam, broad brightness and
-    // colour blend over a wide band, so seams don't show as edges or exposure steps.
-    val lapAcc = (0..levels).map { Mat(eqH shr it, eqW shr it, CvType.CV_32FC3, Scalar(0.0, 0.0, 0.0)) }
-    val maskAcc = (0..levels).map { Mat(eqH shr it, eqW shr it, CvType.CV_32F, Scalar(0.0)) }
-    val margin = block * 4
-    for (i in 0 until frameCount) {
-        if (maxRow[i] < 0) { shifts[i]?.shift?.release(); continue }
-        val x0 = (minCol[i] - margin).coerceAtLeast(0) / block * block
-        val y0 = (minRow[i] - margin).coerceAtLeast(0) / block * block
-        val x1 = minOf(eqW, (maxCol[i] + 1 + margin + block - 1) / block * block)
-        val y1 = minOf(eqH, (maxRow[i] + 1 + margin + block - 1) / block * block)
-        val w = x1 - x0; val h = y1 - y0
-        val mapXData = FloatArray(w * h); val mapYData = FloatArray(w * h); val maskData = FloatArray(w * h)
-        val exifRot = exifRotations.getOrElse(i) { ExifInterface.ORIENTATION_NORMAL }
-        val m = axes[i]
-        var pIdx = 0
-        for (row in y0 until y1) {
-            val cl = cosLat[row]; val py = sinLat[row]
-            for (col in x0 until x1) {
-                val px = sinLon[col] * cl; val pz = cosLon[col] * cl
-                val camZ = px * m[6] + py * m[7] + pz * m[8]
-                if (camZ > 0.001) {
-                    val sensorU = f * (px * m[0] + py * m[1] + pz * m[2]) / camZ + cx_s
-                    val sensorV = f * (px * m[3] + py * m[4] + pz * m[5]) / camZ + cy_s
-                    val imgU: Double; val imgV: Double
-                    when (exifRot) {
-                        ExifInterface.ORIENTATION_ROTATE_90 -> { imgU = sensorV; imgV = sensorW - sensorU }
-                        ExifInterface.ORIENTATION_ROTATE_180 -> { imgU = sensorW - sensorU; imgV = sensorH - sensorV }
-                        ExifInterface.ORIENTATION_ROTATE_270 -> { imgU = sensorH - sensorV; imgV = sensorU }
-                        else -> { imgU = sensorU; imgV = sensorV }
+                    if (camZ > 0.001) {
+                        val sensorU = f * (px * m[0] + py * m[1] + pz * m[2]) / camZ + cx_s
+                        val sensorV = f * (px * m[3] + py * m[4] + pz * m[5]) / camZ + cy_s
+                        val imgU: Double; val imgV: Double
+                        when (exifRot) {
+                            ExifInterface.ORIENTATION_ROTATE_90 -> { imgU = sensorV; imgV = sensorW - sensorU }
+                            ExifInterface.ORIENTATION_ROTATE_180 -> { imgU = sensorW - sensorU; imgV = sensorH - sensorV }
+                            ExifInterface.ORIENTATION_ROTATE_270 -> { imgU = sensorH - sensorV; imgV = sensorU }
+                            else -> { imgU = sensorU; imgV = sensorV }
+                        }
+                        // Claude: clamped, so outside the frame the edge colour repeats instead of black bleeding into the blend
+                        mapXData[pIdx] = imgU.coerceIn(0.0, imW - 1.0).toFloat()
+                        mapYData[pIdx] = imgV.coerceIn(0.0, imH - 1.0).toFloat()
+                    } else {
+                        mapXData[pIdx] = -1f; mapYData[pIdx] = -1f
                     }
-                    // Claude: clamped, so outside the frame the edge colour repeats instead of black bleeding into the blend
-                    mapXData[pIdx] = imgU.coerceIn(0.0, imW - 1.0).toFloat()
-                    mapYData[pIdx] = imgV.coerceIn(0.0, imH - 1.0).toFloat()
-                } else {
-                    mapXData[pIdx] = -1f; mapYData[pIdx] = -1f
+                    maskData[pIdx] = if (label[row * eqW + col].toInt() == i) 1f else 0f
+                    pIdx++
                 }
-                maskData[pIdx] = if (label[row * eqW + col].toInt() == i) 1f else 0f
-                pIdx++
             }
-        }
-        var mapX = Mat(h, w, CvType.CV_32F).apply { put(0, 0, mapXData) }
-        var mapY = Mat(h, w, CvType.CV_32F).apply { put(0, 0, mapYData) }
-        val parallax = shifts[i]
-        if (parallax != null) {
-            // Sample the maps themselves at p + shift, so the frame is still interpolated only once
-            val s = eqW / shiftGridW
-            val big = Mat()
-            Imgproc.resize(parallax.shift, big, Size(parallax.rect.width * s.toDouble(), parallax.rect.height * s.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
-            val bw = big.cols(); val bh = big.rows()
-            val b = FloatArray(bw * bh * 2); big.get(0, 0, b); big.release()
-            val bx0 = parallax.rect.x * s; val by0 = parallax.rect.y * s
-            val gx = FloatArray(w * h); val gy = FloatArray(w * h)
-            var q = 0
-            for (row in y0 until y1) for (col in x0 until x1) {
-                val bx = col - bx0; val by = row - by0
-                val inside = bx in 0 until bw && by in 0 until bh
-                gx[q] = (col - x0) + if (inside) b[(by * bw + bx) * 2] * s else 0f
-                gy[q] = (row - y0) + if (inside) b[(by * bw + bx) * 2 + 1] * s else 0f
-                q++
-            }
-            val gxMat = Mat(h, w, CvType.CV_32F).apply { put(0, 0, gx) }
-            val gyMat = Mat(h, w, CvType.CV_32F).apply { put(0, 0, gy) }
-            val shiftedX = Mat(); val shiftedY = Mat()
-            Imgproc.remap(mapX, shiftedX, gxMat, gyMat, Imgproc.INTER_LINEAR, Core.BORDER_REPLICATE)
-            Imgproc.remap(mapY, shiftedY, gxMat, gyMat, Imgproc.INTER_LINEAR, Core.BORDER_REPLICATE)
-            gxMat.release(); gyMat.release(); mapX.release(); mapY.release()
-            mapX = shiftedX; mapY = shiftedY
-            parallax.shift.release()
-        }
-        var mask = Mat(h, w, CvType.CV_32F).apply { put(0, 0, maskData) }
-        val warped = Mat()
-        val frame = loadFrame(i)
-        Imgproc.remap(frame, warped, mapX, mapY, Imgproc.INTER_LINEAR, Core.BORDER_REPLICATE)
-        frame.release()
-        mapX.release(); mapY.release()
-        var gauss = Mat()
-        warped.convertTo(gauss, CvType.CV_32FC3, gains[i])
-        warped.release()
+            var mapX = Mat(h, w, CvType.CV_32F).apply { put(0, 0, mapXData) }
+            var mapY = Mat(h, w, CvType.CV_32F).apply { put(0, 0, mapYData) }
+            var mask = Mat(h, w, CvType.CV_32F).apply { put(0, 0, maskData) }
+            var gauss = Mat()
+            try {
+                val parallax = shifts[i]
+                if (parallax != null) {
+                    // Sample the maps themselves at p + shift, so the frame is still interpolated only once
+                    val s = eqW / shiftGridW
+                    val big = Mat()
+                    Imgproc.resize(parallax.shift, big, Size(parallax.rect.width * s.toDouble(), parallax.rect.height * s.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
+                    val bw = big.cols(); val bh = big.rows()
+                    val b = FloatArray(bw * bh * 2); big.get(0, 0, b); big.release()
+                    val bx0 = parallax.rect.x * s; val by0 = parallax.rect.y * s
+                    val gx = FloatArray(w * h); val gy = FloatArray(w * h)
+                    var q = 0
+                    for (row in y0 until y1) for (col in x0 until x1) {
+                        val bx = col - bx0; val by = row - by0
+                        val inside = bx in 0 until bw && by in 0 until bh
+                        gx[q] = (col - x0) + if (inside) b[(by * bw + bx) * 2] * s else 0f
+                        gy[q] = (row - y0) + if (inside) b[(by * bw + bx) * 2 + 1] * s else 0f
+                        q++
+                    }
+                    val gxMat = Mat(h, w, CvType.CV_32F).apply { put(0, 0, gx) }
+                    val gyMat = Mat(h, w, CvType.CV_32F).apply { put(0, 0, gy) }
+                    val shiftedX = Mat(); val shiftedY = Mat()
+                    Imgproc.remap(mapX, shiftedX, gxMat, gyMat, Imgproc.INTER_LINEAR, Core.BORDER_REPLICATE)
+                    Imgproc.remap(mapY, shiftedY, gxMat, gyMat, Imgproc.INTER_LINEAR, Core.BORDER_REPLICATE)
+                    gxMat.release(); gyMat.release(); mapX.release(); mapY.release()
+                    mapX = shiftedX; mapY = shiftedY
+                    parallax.shift.release()
+                }
+                val warped = Mat()
+                val frame = loadFrame(i)
+                Imgproc.remap(frame, warped, mapX, mapY, Imgproc.INTER_LINEAR, Core.BORDER_REPLICATE)
+                frame.release()
+                mapX.release(); mapY.release()
+                warped.convertTo(gauss, CvType.CV_32FC3, gains[i])
+                warped.release()
 
-        for (k in 0..levels) {
-            val band: Mat
+                for (k in 0..levels) {
+                    val band: Mat
+                    if (k < levels) {
+                        val down = Mat(); Imgproc.pyrDown(gauss, down)
+                        band = Mat(); Imgproc.pyrUp(down, band, gauss.size())
+                        Core.subtract(gauss, band, band)
+                        gauss.release(); gauss = down
+                    } else {
+                        band = gauss
+                    }
+                    val mask3 = Mat(); Imgproc.cvtColor(mask, mask3, Imgproc.COLOR_GRAY2RGB)
+                    Core.multiply(band, mask3, band)
+                    mask3.release()
+                    val ky0 = y0 shr k; val ky1 = y1 shr k; val kx0 = x0 shr k; val kx1 = x1 shr k
+                    val accRoi = lapAcc[k].submat(ky0, ky1, kx0, kx1)
+                    val maskRoi = maskAcc[k].submat(ky0, ky1, kx0, kx1)
+                    Core.add(accRoi, band, accRoi)
+                    Core.add(maskRoi, mask, maskRoi)
+                    accRoi.release(); maskRoi.release(); band.release()
+                    if (k < levels) {
+                        val maskDown = Mat(); Imgproc.pyrDown(mask, maskDown)
+                        mask.release(); mask = maskDown
+                    }
+                }
+            } finally {
+                mapX.release(); mapY.release(); mask.release(); gauss.release()
+            }
+        }
+
+        // Collapse the pyramid, normalising each level by how much mask reached it.
+        var result = Mat()
+        for (k in levels downTo 0) {
+            val weight = Mat(); Core.max(maskAcc[k], Scalar(1e-6), weight)
+            val weight3 = Mat(); Imgproc.cvtColor(weight, weight3, Imgproc.COLOR_GRAY2RGB)
+            val level = Mat(); Core.divide(lapAcc[k], weight3, level)
+            weight.release(); weight3.release()
             if (k < levels) {
-                val down = Mat(); Imgproc.pyrDown(gauss, down)
-                band = Mat(); Imgproc.pyrUp(down, band, gauss.size())
-                Core.subtract(gauss, band, band)
-                gauss.release(); gauss = down
-            } else {
-                band = gauss
+                val up = Mat(); Imgproc.pyrUp(result, up, level.size())
+                Core.add(level, up, level)
+                up.release()
             }
-            val mask3 = Mat(); Imgproc.cvtColor(mask, mask3, Imgproc.COLOR_GRAY2RGB)
-            Core.multiply(band, mask3, band)
-            mask3.release()
-            val ky0 = y0 shr k; val ky1 = y1 shr k; val kx0 = x0 shr k; val kx1 = x1 shr k
-            val accRoi = lapAcc[k].submat(ky0, ky1, kx0, kx1)
-            val maskRoi = maskAcc[k].submat(ky0, ky1, kx0, kx1)
-            Core.add(accRoi, band, accRoi)
-            Core.add(maskRoi, mask, maskRoi)
-            accRoi.release(); maskRoi.release(); band.release()
-            if (k < levels) {
-                val maskDown = Mat(); Imgproc.pyrDown(mask, maskDown)
-                mask.release(); mask = maskDown
-            }
+            result.release(); result = level
         }
-        mask.release()
+
+        // Every labelled pixel has mask 1 at full resolution; anything else had no frame.
+        val covered = Mat()
+        Core.compare(maskAcc[0], Scalar(0.5), covered, Core.CMP_GT)
+        val uncovered = Mat(); Core.bitwise_not(covered, uncovered)
+        result.setTo(Scalar(0.0, 0.0, 0.0), uncovered)
+        uncovered.release()
+        val rowCover = Mat()
+        Core.reduce(covered, rowCover, 1, Core.REDUCE_MAX, CvType.CV_8U)
+        val rowBytes = ByteArray(eqH)
+        rowCover.get(0, 0, rowBytes)
+        rowCover.release(); covered.release()
+        val coveredTop = rowBytes.indexOfFirst { it.toInt() != 0 }
+        val coveredBottom = rowBytes.indexOfLast { it.toInt() != 0 }
+        if (coveredTop < 0) { result.release(); return null }
+
+        // Convert to RGBA for bitmap output
+        val rgbResult = Mat(eqH, eqW, CvType.CV_8UC3)
+        result.convertTo(rgbResult, CvType.CV_8UC3, 1.0)
+        val rgbaResult = Mat()
+        Imgproc.cvtColor(rgbResult, rgbaResult, Imgproc.COLOR_RGB2RGBA)
+        rgbResult.release(); result.release()
+        return StitchedSphere(rgbaResult, coveredTop, coveredBottom)
+    } finally {
+        lapAcc.forEach { it.release() }
+        maskAcc.forEach { it.release() }
+        shifts.forEach { it?.shift?.release() }
     }
-
-    // Collapse the pyramid, normalising each level by how much mask reached it.
-    var result = Mat()
-    for (k in levels downTo 0) {
-        val weight = Mat(); Core.max(maskAcc[k], Scalar(1e-6), weight)
-        val weight3 = Mat(); Imgproc.cvtColor(weight, weight3, Imgproc.COLOR_GRAY2RGB)
-        val level = Mat(); Core.divide(lapAcc[k], weight3, level)
-        weight.release(); weight3.release()
-        if (k < levels) {
-            val up = Mat(); Imgproc.pyrUp(result, up, level.size())
-            Core.add(level, up, level)
-            up.release()
-        }
-        result.release(); result = level
-    }
-    lapAcc.forEach { it.release() }
-
-    // Every labelled pixel has mask 1 at full resolution; anything else had no frame.
-    val covered = Mat()
-    Core.compare(maskAcc[0], Scalar(0.5), covered, Core.CMP_GT)
-    maskAcc.forEach { it.release() }
-    val uncovered = Mat(); Core.bitwise_not(covered, uncovered)
-    result.setTo(Scalar(0.0, 0.0, 0.0), uncovered)
-    uncovered.release()
-    val rowCover = Mat()
-    Core.reduce(covered, rowCover, 1, Core.REDUCE_MAX, CvType.CV_8U)
-    val rowBytes = ByteArray(eqH)
-    rowCover.get(0, 0, rowBytes)
-    rowCover.release(); covered.release()
-    val coveredTop = rowBytes.indexOfFirst { it.toInt() != 0 }
-    val coveredBottom = rowBytes.indexOfLast { it.toInt() != 0 }
-    if (coveredTop < 0) { result.release(); return null }
-
-    // Convert to RGBA for bitmap output
-    val rgbResult = Mat(eqH, eqW, CvType.CV_8UC3)
-    result.convertTo(rgbResult, CvType.CV_8UC3, 1.0)
-    val rgbaResult = Mat()
-    Imgproc.cvtColor(rgbResult, rgbaResult, Imgproc.COLOR_RGB2RGBA)
-    rgbResult.release(); result.release()
-    return StitchedSphere(rgbaResult, coveredTop, coveredBottom)
 }
 
 /**
@@ -540,12 +559,13 @@ private class SphereGrid(
  * that decides which cells switch to it. A cut through cells where the two frames' colours differ (parallax,
  * moving people, misalignment) is expensive, so seams settle where the overlapping frames agree.
  */
-private fun findSeams(grid: SphereGrid): IntArray {
+private fun findSeams(grid: SphereGrid, job: Job): IntArray {
     val gridW = grid.width; val gridH = grid.height; val n = grid.n
     val label = IntArray(n) { -1 }
     val curCen = FloatArray(n); val curRgb = ByteArray(n * 3)
     val cen = FloatArray(n); val rgb = ByteArray(n * 3)
     for (i in 0 until grid.frameCount) {
+        job.ensureActive()
         grid.project(i, cen, rgb)
         for (k in 0 until n) if (cen[k] > curCen[k]) {
             curCen[k] = cen[k]; label[k] = i
@@ -560,6 +580,7 @@ private fun findSeams(grid: SphereGrid): IntArray {
     var changed = 0
     repeat(2) {
         for (i in 0 until grid.frameCount) {
+            job.ensureActive()
             grid.project(i, cen, rgb)
             val cells = (0 until n).filter { cen[it] > 0f }
             if (cells.isEmpty()) continue
@@ -619,7 +640,7 @@ private class ParallaxShift(val rect: Rect, val shift: Mat)
  * [seamW]-wide label grid); each frame takes half of it, fading to none deeper inside its own region, so both
  * sides of a seam meet in the middle while the rest of the frame stays untouched.
  */
-private fun findParallaxShifts(grid: SphereGrid, seams: IntArray, seamW: Int): List<ParallaxShift?> {
+private fun findParallaxShifts(grid: SphereGrid, seams: IntArray, seamW: Int, job: Job): List<ParallaxShift?> {
     val w = grid.width; val h = grid.height; val n = grid.n
     val ratio = w / seamW
     val label = IntArray(n) { k -> seams[(k / w / ratio) * seamW + (k % w) / ratio] }
@@ -634,6 +655,7 @@ private fun findParallaxShifts(grid: SphereGrid, seams: IntArray, seamW: Int): L
     val cen1 = FloatArray(n); val cen2 = FloatArray(n)
     val gray1 = IntArray(n); val gray2 = IntArray(n)
     for (i in 0 until grid.frameCount) {
+        job.ensureActive()
         grid.project(i, cen, rgb)
         for (k in 0 until n) {
             val c = cen[k]
@@ -654,6 +676,7 @@ private fun findParallaxShifts(grid: SphereGrid, seams: IntArray, seamW: Int): L
     val fade = w / 48f; val maxShift = w / 240f
     var shiftSum = 0.0; var shiftCount = 0
     val result = (0 until grid.frameCount).map { i ->
+        job.ensureActive()
         grid.project(i, cen, rgb)
         var r0 = h; var r1 = -1; var c0 = w; var c1 = -1
         for (k in 0 until n) if (cen[k] > 0f) {
@@ -1090,42 +1113,19 @@ private fun findFeatureMatches(
     return result
 }
 
-/** Writes [jpeg] to the shared gallery as Pictures/[folder]/[filename]. */
-internal fun saveJpegToGallery(jpeg: ByteArray, filename: String, folder: String) {
+/**
+ * Saves [jpeg] for the in-app gallery (the cache for a preview) and, unless [isPreview], to the shared gallery with
+ * the photo info of [source]; returns the app copy's path.
+ */
+internal fun saveOutputImage(jpeg: ByteArray, filename: String, isPreview: Boolean, source: String?): String {
     val context = AndroidAppContext.applicationCtx
-    try {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, filename)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/$folder")
-                put(MediaStore.Images.Media.IS_PENDING, 1)
-            }
-            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            if (uri != null) {
-                context.contentResolver.openOutputStream(uri)?.use { it.write(jpeg) }
-                values.clear()
-                values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                context.contentResolver.update(uri, values, null, null)
-            }
-        } else {
-            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), folder).also { it.mkdirs() }
-            val f = File(dir, filename)
-            f.writeBytes(jpeg)
-            android.media.MediaScannerConnection.scanFile(context, arrayOf(f.absolutePath), null, null)
-        }
-    } catch (e: Exception) {
-        Log.e("PhotoSphere", "save $filename failed", e)
-    }
-}
-
-/** Saves [jpeg] for the in-app gallery (the cache for a preview) and, unless [isPreview], to the shared gallery; returns the app copy's path. */
-internal fun saveOutputImage(jpeg: ByteArray, filename: String, isPreview: Boolean): String {
-    val context = AndroidAppContext.applicationCtx
-    if (!isPreview) saveJpegToGallery(jpeg, filename, "Prescent/PhotoSphere")
     val dir = if (isPreview) context.cacheDir else File(context.filesDir, "spheres").also { it.mkdirs() }
     val file = File(dir, filename)
     file.writeBytes(jpeg)
+    if (!isPreview) {
+        copyPhotoInfo(source, file)
+        publishJpeg(file, "Prescent/PhotoSphere", source)
+    }
     return file.absolutePath
 }
 
@@ -1166,7 +1166,7 @@ internal fun withPhotoSphereXmp(jpeg: ByteArray, fullW: Int, fullH: Int, cropped
     return jpeg.copyOfRange(0, insertAt) + app1 + jpeg.copyOfRange(insertAt, jpeg.size)
 }
 
-private fun processHomographyFallback(mats: List<Mat>, isPreview: Boolean): String? {
+private fun processHomographyFallback(mats: List<Mat>, isPreview: Boolean, source: String): String? {
     val context = AndroidAppContext.applicationCtx
     if (mats.size < 2) return null
 
@@ -1286,40 +1286,7 @@ private fun processHomographyFallback(mats: List<Mat>, isPreview: Boolean): Stri
         bitmap.recycle()
         previewFile.absolutePath
     } else {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val values = ContentValues().apply {
-                    put(MediaStore.Images.Media.DISPLAY_NAME, filename)
-                    put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Prescent")
-                    put(MediaStore.Images.Media.IS_PENDING, 1)
-                }
-                val uri = context.contentResolver.insert(
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
-                )
-                if (uri != null) {
-                    context.contentResolver.openOutputStream(uri)?.use {
-                        bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it)
-                    }
-                    values.clear(); values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                    context.contentResolver.update(uri, values, null, null)
-                }
-            } else {
-                val dir = File(
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-                    "Prescent"
-                ).also { it.mkdirs() }
-                val f = File(dir, filename)
-                FileOutputStream(f).use { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-                android.media.MediaScannerConnection.scanFile(
-                    context, arrayOf(f.absolutePath), null, null
-                )
-            }
-        } catch (e: Exception) { Log.e("PhotoSphere", "save failed", e) }
-        val cacheFile = File(context.cacheDir, filename)
-        FileOutputStream(cacheFile).use { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-        bitmap.recycle()
-        cacheFile.absolutePath
+        saveJpegToGallery(bitmap, "photosphere_pano", source).also { bitmap.recycle() }
     }
     Log.d("PhotoSphere", "Homography stitch complete: $savedPath")
     return savedPath

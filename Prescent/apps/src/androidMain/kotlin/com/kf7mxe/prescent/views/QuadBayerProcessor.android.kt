@@ -1,13 +1,19 @@
 package com.kf7mxe.prescent.views
 
 import android.content.ContentValues
+import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.ImageFormat
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import com.lightningkite.kiteui.views.AndroidAppContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.opencv.android.Utils
 import org.opencv.core.Core
@@ -37,78 +43,52 @@ actual suspend fun processQuadBayer(
     fun track(m: Mat): Mat = m.also { live.add(it) }
 
     try {
-        val frames = rawFiles.map { QuadBayerEngine.readRawFile(it) }
-        val refFrame = frames.first()
-        val fullW = refFrame.width
-        val fullH = refFrame.height
-        val outW = fullW / 2
-        val outH = fullH / 2
-
-        // Step 1: load and normalize all frames to [0,1] float Bayer
-        val normalized = mutableListOf<Mat>()
-        for (frame in frames) {
-            val raw16 = track(Mat(fullH, fullW, CvType.CV_16UC1))
-            raw16.put(0, 0, frame.pixels)
-            val f32 = track(Mat(fullH, fullW, CvType.CV_32FC1))
-            raw16.convertTo(f32, CvType.CV_32FC1)
-            raw16.release()
-            val avgBlack = (frame.blackLevel[0] + frame.blackLevel[1]
-                + frame.blackLevel[2] + frame.blackLevel[3]) / 4.0
-            Core.subtract(f32, Scalar.all(avgBlack), f32)
-            Core.multiply(f32, Scalar.all(1.0 / frame.whiteLevel), f32)
-            Core.max(f32, Scalar.all(0.0), f32)
-            Core.min(f32, Scalar.all(1.0), f32)
-            normalized.add(f32)
-        }
-
-        // Step 2a: smart frame selection — drop blurry frames
-        if (options.smartSelection && normalized.size > 2) {
-            val scored = normalized.mapIndexed { idx, m ->
+        // Step 1: smart frame selection — drop blurry frames. Claude: frames are read one at a time (twice when
+        // selecting) so only one full-size mosaic is in memory beside the running sum
+        val kept = if (options.smartSelection && rawFiles.size > 2) {
+            val sharpness = rawFiles.map { path ->
+                ensureActive()
+                val (_, m) = readNormalized(path)
                 val lap = Mat(); Imgproc.Laplacian(m, lap, CvType.CV_32F)
                 val mean = MatOfDouble(); val stddev = MatOfDouble()
                 Core.meanStdDev(lap, mean, stddev)
-                val sharpness = stddev.toArray().firstOrNull() ?: 0.0
-                lap.release(); mean.release(); stddev.release()
-                idx to sharpness
+                val score = stddev.toArray().firstOrNull() ?: 0.0
+                m.release(); lap.release(); mean.release(); stddev.release()
+                score
             }
-            val keepCount = (scored.size * 0.75).toInt().coerceAtLeast(2)
-            val keptIndices = scored.sortedByDescending { it.second }.take(keepCount).map { it.first }.toSet()
-            val toRemove = normalized.indices.filter { it !in keptIndices }.sortedDescending()
-            for (i in toRemove) { normalized[i].release(); normalized.removeAt(i) }
-            Log.d("QuadBayer", "Smart selection: ${scored.size} -> ${normalized.size} frames")
-        }
+            val keepCount = (rawFiles.size * 0.75).toInt().coerceAtLeast(2)
+            rawFiles.indices.sortedByDescending { sharpness[it] }.take(keepCount).sorted().map { rawFiles[it] }
+                .also { Log.d("QuadBayer", "Smart selection: ${rawFiles.size} -> ${it.size} frames") }
+        } else rawFiles
 
-        // Step 2: merge multiple frames (average)
-        val merged: Mat
-        if (normalized.size > 1) {
-            merged = track(Mat(normalized[0].size(), CvType.CV_32FC1, Scalar.all(0.0)))
-            for (m in normalized) Core.add(merged, m, merged)
-            Core.divide(merged, Scalar.all(normalized.size.toDouble()), merged)
-            normalized.forEach { if (it != merged) it.release() }
-        } else {
-            merged = normalized[0]
+        // Step 2: merge the frames (average) as [0,1] float Bayer
+        var refFrame: QuadBayerEngine.RawFrame? = null
+        var merged: Mat? = null
+        for (path in kept) {
+            ensureActive()
+            val (frame, m) = readNormalized(path)
+            track(m)
+            if (merged == null) { refFrame = frame; merged = m }
+            else { Core.add(merged, m, merged); m.release() }
         }
+        Core.multiply(merged!!, Scalar.all(1.0 / kept.size), merged)
+        val ref = refFrame!!
+        val fullW = ref.width
+        val fullH = ref.height
+        val avgBlack = ref.blackLevel.average()
 
         // Step 2b: optionally save merged RAW as DNG
         val dngPath: String? = if (options.saveDng) {
             try {
                 val rawDir = File(rawFiles.first()).parentFile
                 val dngFile = File(rawDir, "merged.dng")
-                // Convert merged float back to uint16 and create a temp RawFrame
-                val merged16 = Mat(fullH, fullW, CvType.CV_16UC1)
-                merged.convertTo(merged16, CvType.CV_16UC1, 65535.0)
+                // Claude: back to the sensor's own scale, so the DNG's BlackLevel/WhiteLevel tags describe it
+                val merged16 = Mat()
+                merged.convertTo(merged16, CvType.CV_16UC1, ref.whiteLevel - avgBlack, avgBlack)
                 val pixelArray = ShortArray(fullW * fullH)
                 merged16.get(0, 0, pixelArray)
                 merged16.release()
-                val rawFrame = QuadBayerEngine.RawFrame(
-                    width = fullW, height = fullH,
-                    bitDepth = refFrame.bitDepth,
-                    bayerPattern = refFrame.bayerPattern,
-                    blackLevel = refFrame.blackLevel,
-                    whiteLevel = refFrame.whiteLevel,
-                    pixels = pixelArray
-                )
-                saveRawAsDng(rawFrame, dngFile.absolutePath)
+                saveRawAsDng(ref.copy(pixels = pixelArray), dngFile.absolutePath)
                 Log.d("QuadBayer", "DNG saved: ${dngFile.absolutePath}")
                 dngFile.absolutePath
             } catch (e: Exception) {
@@ -117,25 +97,30 @@ actual suspend fun processQuadBayer(
             }
         } else null
 
-        val bayerCode = bayerPatternToCode(refFrame.bayerPattern)
-
-        // Step 3: full-resolution demosaic first, then downscale.
-        // Quad Bayer has all 4 colors in each 2×2 cluster — subsampling before
-        // demosaic would pick only red pixels (all-Red Bayer → B&W output).
-        val bayer16Full = track(Mat(fullH, fullW, CvType.CV_16UC1))
+        ensureActive()
+        val bayer16Full = track(Mat())
         merged.convertTo(bayer16Full, CvType.CV_16UC1, 65535.0)
         merged.release()
 
-        val rgb16Full = track(Mat(fullH, fullW, CvType.CV_16UC3))
-        Imgproc.cvtColor(bayer16Full, rgb16Full, bayerCode)
+        // Step 3: demosaic. A full-resolution quad-Bayer readout is binned to half size afterwards; a preview
+        // takes each 2×2 cell as one RGB pixel instead, which is a half-size demosaic for free.
+        val rgb32f = track(Mat())
+        if (maxPreviewSize > 0) {
+            val rgb16 = superpixelDemosaic(bayer16Full, ref.bayerPattern)
+            rgb16.convertTo(rgb32f, CvType.CV_32FC3, 1.0 / 65535.0)
+            rgb16.release()
+        } else {
+            val rgb16 = track(Mat())
+            Imgproc.cvtColor(bayer16Full, rgb16, bayerPatternToCode(ref.bayerPattern))
+            if (isFullResQuadBayer(fullW, fullH)) {
+                Imgproc.resize(rgb16, rgb16, Size(fullW / 2.0, fullH / 2.0), 0.0, 0.0, Imgproc.INTER_AREA)
+            }
+            rgb16.convertTo(rgb32f, CvType.CV_32FC3, 1.0 / 65535.0)
+            rgb16.release()
+        }
         bayer16Full.release()
-
-        val rgb32f = track(Mat(outH, outW, CvType.CV_32FC3))
-        val rgb16Half = track(Mat())
-        Imgproc.resize(rgb16Full, rgb16Half, Size(outW.toDouble(), outH.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
-        rgb16Full.release()
-        rgb16Half.convertTo(rgb32f, CvType.CV_32FC3, 1.0 / 65535.0)
-        rgb16Half.release()
+        val outW = rgb32f.cols()
+        val outH = rgb32f.rows()
 
         // Step 4: algorithm-specific post-processing on RGB
         when (options.algorithm) {
@@ -163,8 +148,18 @@ actual suspend fun processQuadBayer(
             }
         }
 
-        autoWhiteBalance(rgb32f)
-        toneMapReinhard(rgb32f)
+        val bracket = options.bracket
+        if (bracket == null) {
+            autoWhiteBalance(rgb32f)
+            toneMapReinhard(rgb32f)
+        } else {
+            // Claude: every bracket gets the same fixed treatment so their relative brightness survives for the HDR merge
+            val wb = bracket.whiteBalance
+            if (wb != null) Core.multiply(rgb32f, Scalar(wb[2], wb[1], wb[0]), rgb32f) // BGR order
+            else autoWhiteBalance(rgb32f)
+            Core.min(rgb32f, Scalar.all(1.0), rgb32f)
+            Core.pow(rgb32f, 1.0 / 2.2, rgb32f)
+        }
 
         if (maxPreviewSize > 0) {
             val scale = maxPreviewSize.toDouble() / maxOf(outW, outH).coerceAtLeast(1)
@@ -172,12 +167,14 @@ actual suspend fun processQuadBayer(
                 val scaled = track(Mat())
                 Imgproc.resize(rgb32f, scaled, Size((outW * scale).toDouble(), (outH * scale).toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
                 rgb32f.release()
-                return@withContext saveToJpeg(scaled, "quadbayer")
+                return@withContext saveToJpeg(scaled, "quadbayer").also { writeExposure(it, bracket) }
             }
         }
 
-        return@withContext saveToJpeg(rgb32f, "quadbayer")
-    } catch (e: Exception) {
+        return@withContext saveToJpeg(rgb32f, "quadbayer").also { writeExposure(it, bracket) }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
         Log.e("QuadBayer", "Processing failed", e)
         return@withContext null
     } finally {
@@ -185,6 +182,61 @@ actual suspend fun processQuadBayer(
             try { m.release() } catch (_: Exception) {}
         }
     }
+}
+
+/** Returns the RAW file at [path] as a float Bayer mosaic scaled so black is 0 and white is 1, and its header without pixels. */
+private fun readNormalized(path: String): Pair<QuadBayerEngine.RawFrame, Mat> {
+    val frame = QuadBayerEngine.readRawFile(path)
+    val raw16 = Mat(frame.height, frame.width, CvType.CV_16UC1)
+    raw16.put(0, 0, frame.pixels)
+    val black = frame.blackLevel.average()
+    val range = (frame.whiteLevel - black).coerceAtLeast(1.0)
+    val f32 = Mat()
+    raw16.convertTo(f32, CvType.CV_32FC1, 1.0 / range, -black / range)
+    raw16.release()
+    Core.max(f32, Scalar.all(0.0), f32)
+    Core.min(f32, Scalar.all(1.0), f32)
+    return frame.copy(pixels = ShortArray(0)) to f32
+}
+
+/**
+ * Returns whether a RAW frame of [width]×[height] is a full-resolution quad-Bayer readout: some camera lists that
+ * RAW size while its largest JPEG is at most about half as wide, as quad-Bayer sensors that bin their output do.
+ */
+private fun isFullResQuadBayer(width: Int, height: Int): Boolean = try {
+    val manager = AndroidAppContext.applicationCtx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    manager.cameraIdList.any { id ->
+        val map = manager.getCameraCharacteristics(id).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val listsRaw = map?.getOutputSizes(ImageFormat.RAW_SENSOR)?.any { it.width == width && it.height == height } == true
+        val maxJpegWidth = map?.getOutputSizes(ImageFormat.JPEG)?.maxOfOrNull { it.width } ?: width
+        listsRaw && maxJpegWidth * 1.6 < width
+    }
+} catch (e: Exception) {
+    Log.e("QuadBayer", "Couldn't check for a quad-Bayer sensor", e)
+    false
+}
+
+/** Returns the 16-bit Bayer [mosaic] as half-size BGR, each 2×2 cell giving one pixel (its two greens averaged). */
+private fun superpixelDemosaic(mosaic: Mat, pattern: Int): Mat {
+    val size = Size((mosaic.cols() / 2).toDouble(), (mosaic.rows() / 2).toDouble())
+    fun plane(ox: Int, oy: Int): Mat {
+        val m = Mat(2, 3, CvType.CV_64F)
+        m.put(0, 0, 2.0, 0.0, ox.toDouble(), 0.0, 2.0, oy.toDouble())
+        val out = Mat()
+        Imgproc.warpAffine(mosaic, out, m, size, Imgproc.INTER_NEAREST + Imgproc.WARP_INVERSE_MAP)
+        m.release()
+        return out
+    }
+    // Claude: Camera2 patterns RGGB, GRBG, GBRG, BGGR put red at (0,0), (1,0), (0,1), (1,1)
+    val rx = if (pattern == 1 || pattern == 3) 1 else 0
+    val ry = if (pattern == 2 || pattern == 3) 1 else 0
+    val r = plane(rx, ry); val b = plane(1 - rx, 1 - ry)
+    val g = plane(1 - rx, ry); val g2 = plane(rx, 1 - ry)
+    Core.addWeighted(g, 0.5, g2, 0.5, 0.0, g)
+    val bgr = Mat()
+    Core.merge(listOf(b, g, r), bgr)
+    r.release(); g.release(); g2.release(); b.release()
+    return bgr
 }
 
 private fun bayerPatternToCode(pattern: Int): Int {
@@ -293,42 +345,9 @@ private fun toneMapReinhard(bgr: Mat) {
     Core.max(bgr, Scalar.all(0.0), bgr)
 }
 
-fun saveBayerToGallery(bitmap: Bitmap): String? {
+fun saveDngToGallery(dngFile: java.io.File, name: String = "quadbayer") {
     val context = AndroidAppContext.applicationCtx
-    val filename = "prescent_quadbayer_${System.currentTimeMillis()}.jpg"
-    return try {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, filename)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Prescent")
-                put(MediaStore.Images.Media.IS_PENDING, 1)
-            }
-            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
-            context.contentResolver.openOutputStream(uri)?.use { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-            values.clear(); values.put(MediaStore.Images.Media.IS_PENDING, 0)
-            context.contentResolver.update(uri, values, null, null)
-            val cacheFile = File(context.cacheDir, filename)
-            FileOutputStream(cacheFile).use { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-            cacheFile.absolutePath
-        } else {
-            val picturesDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Prescent").also { it.mkdirs() }
-            val file = File(picturesDir, filename)
-            FileOutputStream(file).use { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-            android.media.MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), null, null)
-            file.absolutePath
-        }
-    } catch (e: Exception) {
-        Log.e("QuadBayer", "saveToGallery failed", e)
-        val cacheFile = File(context.cacheDir, filename)
-        FileOutputStream(cacheFile).use { bitmap.compress(Bitmap.CompressFormat.JPEG, 90, it) }
-        cacheFile.absolutePath
-    }
-}
-
-fun saveDngToGallery(dngFile: java.io.File) {
-    val context = AndroidAppContext.applicationCtx
-    val filename = "prescent_quadbayer_${System.currentTimeMillis()}.dng"
+    val filename = "prescent_${name}_${System.currentTimeMillis()}.dng"
     try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
@@ -339,11 +358,16 @@ fun saveDngToGallery(dngFile: java.io.File) {
             }
             val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             if (uri != null) {
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    dngFile.inputStream().use { inp -> inp.copyTo(out) }
+                try {
+                    val out = context.contentResolver.openOutputStream(uri) ?: error("No output stream")
+                    out.use { dngFile.inputStream().use { inp -> inp.copyTo(it) } }
+                } catch (e: Exception) {
+                    context.contentResolver.delete(uri, null, null)
+                    throw e
                 }
                 values.clear(); values.put(MediaStore.Images.Media.IS_PENDING, 0)
                 context.contentResolver.update(uri, values, null, null)
+                com.kf7mxe.prescent.utils.currentGallerySave()?.savedUri = uri.toString()
                 Log.d("QuadBayer", "DNG saved to gallery: $filename")
             }
         } else {
@@ -356,6 +380,19 @@ fun saveDngToGallery(dngFile: java.io.File) {
         }
     } catch (e: Exception) {
         Log.e("QuadBayer", "DNG gallery save failed", e)
+    }
+}
+
+/** Writes [bracket]'s shutter time and ISO into the EXIF of the JPEG at [path], so HDR merging knows the exposure. */
+private fun writeExposure(path: String, bracket: BracketInfo?) {
+    if (bracket == null) return
+    try {
+        val exif = android.media.ExifInterface(path)
+        exif.setAttribute(android.media.ExifInterface.TAG_EXPOSURE_TIME, "${bracket.exposureTimeNs / 1000}/1000000")
+        exif.setAttribute(android.media.ExifInterface.TAG_ISO_SPEED_RATINGS, bracket.iso.toString())
+        exif.saveAttributes()
+    } catch (e: Exception) {
+        Log.e("QuadBayer", "EXIF write failed for $path", e)
     }
 }
 

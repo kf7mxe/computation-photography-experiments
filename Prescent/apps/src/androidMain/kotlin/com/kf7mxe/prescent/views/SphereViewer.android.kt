@@ -13,6 +13,7 @@ import com.lightningkite.kiteui.views.*
 import com.lightningkite.reactive.context.reactive
 import com.lightningkite.reactive.core.Reactive
 import java.io.File
+import java.util.concurrent.Executors
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -34,14 +35,20 @@ actual fun ElementWriter.sphereViewer(path: Reactive<String?>, rightEye: Reactiv
 /** Equirectangular image plus where it sits in the full sphere, read from its GPano XMP. */
 private class Panorama(val pixels: IntArray, val width: Int, val height: Int, val fullWidth: Int, val fullHeight: Int, val top: Int)
 
+/** Decodes panoramas one at a time, so switching images quickly doesn't pile up decodes of full-size images. */
+private val decoder = Executors.newSingleThreadExecutor()
+
 /**
- * Renders a perspective view of an equirectangular panorama on the CPU at half resolution.
+ * Renders a perspective view of an equirectangular panorama on the CPU at half resolution, a quarter while touched.
  * Dragging turns the view, pinching changes the field of view.
  */
 private class SphereView(context: Context) : View(context) {
     private var panorama: Panorama? = null
+    /** The file [panorama] was decoded from, which lags [loadedPaths] while a load is under way. */
+    private var panoramaPath: String? = null
     private var rightPanorama: Panorama? = null
-    private var loadedPaths: Pair<String?, String?>? = null
+    @Volatile private var loadedPaths: Pair<String?, String?>? = null
+    private var touching = false
     private var yawDeg = 0.0
     private var pitchDeg = 0.0
     private var fovDeg = 80.0
@@ -62,22 +69,25 @@ private class SphereView(context: Context) : View(context) {
     fun load(path: String?, rightPath: String?) {
         val paths = path to rightPath
         if (paths == loadedPaths) return
-        val sameLeft = path == loadedPaths?.first
         loadedPaths = paths
-        if (path == null) { panorama = null; rightPanorama = null; invalidate(); return }
-        Thread {
-            val left = if (sameLeft) panorama else decodePanorama(path)
+        if (path == null) { panorama = null; panoramaPath = null; rightPanorama = null; invalidate(); return }
+        val reuse = if (path == panoramaPath) panorama else null
+        decoder.execute {
+            // Claude: a newer load was asked for while this one waited its turn
+            if (loadedPaths != paths) return@execute
+            val left = reuse ?: decodePanorama(path)
             val right = rightPath?.let { decodePanorama(it) }
             post {
                 if (loadedPaths == paths) {
-                    panorama = left
-                    rightPanorama = right
                     // Claude: toggling the anaglyph keeps the view where it was
-                    if (!sameLeft) { yawDeg = 0.0; pitchDeg = 0.0 }
+                    if (path != panoramaPath) { yawDeg = 0.0; pitchDeg = 0.0 }
+                    panorama = left
+                    panoramaPath = path
+                    rightPanorama = right
                     invalidate()
                 }
             }
-        }.start()
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -88,6 +98,7 @@ private class SphereView(context: Context) : View(context) {
                 // Claude: keep a surrounding scroll view from stealing horizontal and vertical drags
                 parent?.requestDisallowInterceptTouchEvent(true)
                 lastX = event.x; lastY = event.y
+                touching = true
             }
             MotionEvent.ACTION_MOVE -> if (!scaleDetector.isInProgress && event.pointerCount == 1) {
                 val degreesPerPixel = fovDeg / width.coerceAtLeast(1)
@@ -99,7 +110,11 @@ private class SphereView(context: Context) : View(context) {
             } else {
                 lastX = event.x; lastY = event.y
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> parent?.requestDisallowInterceptTouchEvent(false)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                parent?.requestDisallowInterceptTouchEvent(false)
+                touching = false
+                invalidate()
+            }
         }
         return true
     }
@@ -109,8 +124,10 @@ private class SphereView(context: Context) : View(context) {
         val pano = panorama ?: return
         // Claude: both eyes come from the same capture, so they share size and crop
         val right = rightPanorama?.takeIf { it.width == pano.width && it.height == pano.height }
-        val w = (width / 2).coerceAtLeast(1)
-        val h = (height / 2).coerceAtLeast(1)
+        // Claude: every pixel costs two atan2 and a sqrt on the UI thread; a coarser view keeps drags smooth
+        val divisor = if (touching) 4 else 2
+        val w = (width / divisor).coerceAtLeast(1)
+        val h = (height / divisor).coerceAtLeast(1)
         if (frame?.width != w || frame?.height != h) {
             frame?.recycle()
             frame = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)

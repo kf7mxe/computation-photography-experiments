@@ -27,7 +27,9 @@ import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 data class RawSensorInfo(
     val supportsRaw: Boolean = false,
@@ -39,7 +41,8 @@ data class RawSensorInfo(
     val physicalSize: android.util.SizeF? = null
 )
 
-data class ManualExposure(val exposureTimeNs: Long, val iso: Int)
+/** Holds a fixed exposure; [whiteBalance] is the red, green, blue gains auto white balance chose, when metered. */
+data class ManualExposure(val exposureTimeNs: Long, val iso: Int, val whiteBalance: List<Double>? = null)
 
 object QuadBayerEngine {
     private const val TAG = "QuadBayerEngine"
@@ -156,6 +159,7 @@ object QuadBayerEngine {
             session = openedSession
 
             var resultExp = 0L; var resultIso = 0
+            var resultGains: List<Double>? = null
             val latch = CountDownLatch(1)
             val req = openedDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
             req.addTarget(openedReader.surface)
@@ -166,6 +170,10 @@ object QuadBayerEngine {
                     val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
                     if (exp != null && exp > 0L) resultExp = exp
                     if (iso != null && iso > 0) resultIso = iso
+                    result.get(CaptureResult.COLOR_CORRECTION_GAINS)?.let { g ->
+                        val green = (g.greenEven + g.greenOdd) / 2.0
+                        if (green > 0) resultGains = listOf(g.red / green, 1.0, g.blue / green)
+                    }
                     latch.countDown()
                 }
                 override fun onCaptureFailed(s: CameraCaptureSession, r: CaptureRequest, f: CaptureFailure) {
@@ -177,7 +185,8 @@ object QuadBayerEngine {
 
             val exp = resultExp.coerceIn(bounds.exposureRange.lower, bounds.exposureRange.upper)
             val iso = resultIso.coerceIn(bounds.isoRange.lower, bounds.isoRange.upper)
-            return ManualExposure(exp, iso)
+            Log.d(TAG, "Metered exp=$exp iso=$iso wb=$resultGains")
+            return ManualExposure(exp, iso, resultGains)
         } catch (e: Exception) {
             Log.e(TAG, "Metering failed", e)
             return null
@@ -219,23 +228,7 @@ object QuadBayerEngine {
 
             openedReader.setOnImageAvailableListener({ rdr ->
                 val image = rdr.acquireNextImage() ?: return@setOnImageAvailableListener
-                val plane = image.planes[0]
-                val buffer = plane.buffer.order(ByteOrder.LITTLE_ENDIAN)
-                val shorts = ShortArray(image.width * image.height)
-                // Claude: RAW_SENSOR rows are commonly padded — copy row by row honoring rowStride
-                if (plane.pixelStride == 2) {
-                    for (row in 0 until image.height) {
-                        buffer.position(row * plane.rowStride)
-                        buffer.asShortBuffer().get(shorts, row * image.width, image.width)
-                    }
-                } else {
-                    for (row in 0 until image.height) {
-                        val rowStart = row * plane.rowStride
-                        for (col in 0 until image.width) {
-                            shorts[row * image.width + col] = buffer.getShort(rowStart + col * plane.pixelStride)
-                        }
-                    }
-                }
+                val shorts = copyRawPixels(image)
                 // Allocate the frame number when the image arrives, not when the write runs.
                 val idx = frameIndex.getAndIncrement()
                 val iw = image.width; val ih = image.height
@@ -313,7 +306,29 @@ object QuadBayerEngine {
     }
 
     // Claude: CameraX closes the camera asynchronously after unbindAll(), so the first attempts can hit "in use".
-    private fun openCamera(manager: CameraManager, cameraId: String, handler: Handler): CameraDevice? {
+    /** Returns the pixels of the RAW_SENSOR [image], row after row without padding. */
+    internal fun copyRawPixels(image: android.media.Image): ShortArray {
+        val plane = image.planes[0]
+        val buffer = plane.buffer.order(ByteOrder.LITTLE_ENDIAN)
+        val shorts = ShortArray(image.width * image.height)
+        // Claude: RAW_SENSOR rows are commonly padded — copy row by row honoring rowStride
+        if (plane.pixelStride == 2) {
+            for (row in 0 until image.height) {
+                buffer.position(row * plane.rowStride)
+                buffer.asShortBuffer().get(shorts, row * image.width, image.width)
+            }
+        } else {
+            for (row in 0 until image.height) {
+                val rowStart = row * plane.rowStride
+                for (col in 0 until image.width) {
+                    shorts[row * image.width + col] = buffer.getShort(rowStart + col * plane.pixelStride)
+                }
+            }
+        }
+        return shorts
+    }
+
+    internal fun openCamera(manager: CameraManager, cameraId: String, handler: Handler): CameraDevice? {
         repeat(5) { attempt ->
             openCameraOnce(manager, cameraId, handler)?.let { return it }
             Log.w(TAG, "openCamera attempt ${attempt + 1} failed")
@@ -324,16 +339,26 @@ object QuadBayerEngine {
 
     private fun openCameraOnce(manager: CameraManager, cameraId: String, handler: Handler): CameraDevice? {
         val latch = CountDownLatch(1)
-        var device: CameraDevice? = null
+        val device = AtomicReference<CameraDevice?>(null)
+        val abandoned = AtomicBoolean(false)
         manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
-            override fun onOpened(d: CameraDevice) { device = d; latch.countDown() }
+            override fun onOpened(d: CameraDevice) {
+                device.set(d)
+                latch.countDown()
+                // Claude: opened after the wait gave up; nobody else will close it
+                if (abandoned.get()) device.getAndSet(null)?.close()
+            }
             override fun onDisconnected(d: CameraDevice) { d.close(); latch.countDown() }
             override fun onError(d: CameraDevice, e: Int) { d.close(); latch.countDown() }
         }, handler)
-        return if (latch.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)) device else null
+        if (latch.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)) return device.get()
+        abandoned.set(true)
+        // Claude: whichever of this and onOpened takes the device out closes it, so it's closed exactly once
+        device.getAndSet(null)?.close()
+        return null
     }
 
-    private fun createSession(device: CameraDevice, reader: ImageReader, handler: Handler): CameraCaptureSession? {
+    internal fun createSession(device: CameraDevice, reader: ImageReader, handler: Handler): CameraCaptureSession? {
         val latch = CountDownLatch(1)
         var session: CameraCaptureSession? = null
         device.createCaptureSession(listOf(reader.surface),
@@ -344,32 +369,33 @@ object QuadBayerEngine {
         return if (latch.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)) session else null
     }
 
-    fun readRawFile(path: String): RawFrame {
-        val bytes = File(path).readBytes()
-        if (bytes.size < HEADER_SIZE) {
-            throw IllegalArgumentException("Truncated .raw file (header missing): $path (${bytes.size} bytes)")
+    fun readRawFile(path: String): RawFrame = java.io.RandomAccessFile(path, "r").use { file ->
+        val size = file.length()
+        if (size < HEADER_SIZE) {
+            throw IllegalArgumentException("Truncated .raw file (header missing): $path ($size bytes)")
         }
-        val header = ByteBuffer.wrap(bytes, 0, HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN)
-        val magic = header.getInt()
+        // Claude: mapped rather than read into a byte array, so only the pixels themselves land on the Java heap
+        val data = file.channel.map(java.nio.channels.FileChannel.MapMode.READ_ONLY, 0, size).order(ByteOrder.LITTLE_ENDIAN)
+        val magic = data.getInt()
         if (magic != HEADER_MAGIC) throw IllegalArgumentException("Invalid .raw file: $path")
-        val width = header.getInt(); val height = header.getInt()
-        val bitDepth = header.getInt(); val bayerPattern = header.getInt()
-        val blackLevel = intArrayOf(header.getInt(), header.getInt(), header.getInt(), header.getInt())
-        val whiteLevel = header.getInt()
+        val width = data.getInt(); val height = data.getInt()
+        val bitDepth = data.getInt(); val bayerPattern = data.getInt()
+        val blackLevel = intArrayOf(data.getInt(), data.getInt(), data.getInt(), data.getInt())
+        val whiteLevel = data.getInt()
         if (width <= 0 || height <= 0) {
             throw IllegalArgumentException("Invalid .raw dimensions ${width}x$height: $path")
         }
         val pixelCount = width * height
-        val expectedSize = HEADER_SIZE + pixelCount * 2
-        if (bytes.size != expectedSize) {
+        val expectedSize = HEADER_SIZE + pixelCount * 2L
+        if (size != expectedSize) {
             throw IllegalArgumentException(
-                "Truncated .raw file: $path (expected $expectedSize bytes for ${width}x$height, got ${bytes.size})"
+                "Truncated .raw file: $path (expected $expectedSize bytes for ${width}x$height, got $size)"
             )
         }
         val pixels = ShortArray(pixelCount)
-        ByteBuffer.wrap(bytes, HEADER_SIZE, bytes.size - HEADER_SIZE)
-            .order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(pixels)
-        return RawFrame(width, height, bitDepth, bayerPattern, blackLevel, whiteLevel, pixels)
+        data.position(HEADER_SIZE)
+        data.asShortBuffer().get(pixels)
+        RawFrame(width, height, bitDepth, bayerPattern, blackLevel, whiteLevel, pixels)
     }
 }
 

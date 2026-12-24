@@ -9,7 +9,10 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import com.lightningkite.kiteui.views.AndroidAppContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.opencv.android.Utils
 import org.opencv.core.*
@@ -38,35 +41,47 @@ actual suspend fun processNightSight(
     fun track(m: Mat): Mat = m.also { live.add(it) }
     fun trackAll(ms: List<Mat>): List<Mat> = ms.also { live.addAll(it) }
 
+    // Claude: each stage's input is released as soon as the next stage's output exists; the tracking set only
+    // catches what's left when something fails or is cancelled part-way
+    fun releaseAll(ms: List<Mat>) = ms.forEach { it.release() }
+
     try {
-        // 1. Load frames
-        val frames = trackAll(loadFrames(images, isPreview, maxPreviewSize))
+        // 1. Load frames; with gyro traces, the shakiest are dropped before loading
+        val lucky = useLuckyPreFilter && algorithm.supportsLuckyPreFilter
+        val steadiest = if (lucky) steadiestByGyro(images, luckyKeepFraction) else null
+        val frames = loadFrames(steadiest ?: images, isPreview, maxPreviewSize, ::track)
         if (frames.size < 2) return@withContext null
 
         // 2. Load dark frame
         val darkFrame = loadDarkFrame(darkFramePath)?.let { track(it) }
 
         // 3. Align frames using MTB
+        ensureActive()
         val aligned = trackAll(alignFrames(frames))
         var validFrames = aligned.filter { !it.empty() }
         if (validFrames.isEmpty()) {
             Log.w("NightSight", "All aligned frames empty, falling back to raw frames")
             validFrames = trackAll(frames.map { it.clone() })
         }
+        releaseAll(frames); releaseAll(aligned.filter { it.empty() })
 
         // 4. Dark frame subtract
+        ensureActive()
         val subtracted = trackAll(subtractDarkFrame(validFrames, darkFrame))
+        if (subtracted !== validFrames) releaseAll(validFrames)
+        darkFrame?.release()
         if (subtracted.isEmpty()) {
             Log.e("NightSight", "No valid frames after subtraction, aborting")
             return@withContext null
         }
 
         // 5. Lucky pre-filter: select sharpest frames
-        val workingFrames = if (useLuckyPreFilter && algorithm.supportsLuckyPreFilter) {
-            trackAll(luckySelect(subtracted, luckyKeepFraction))
-        } else subtracted
+        ensureActive()
+        val workingFrames = if (lucky && steadiest == null) luckySelect(subtracted, luckyKeepFraction) else subtracted
+        releaseAll(subtracted.filter { it !in workingFrames })
 
         // 6. Stack by algorithm
+        ensureActive()
         val stacked = when (algorithm) {
             NightSightAlgorithm.AVERAGE -> {
                 if (starTrail) stackMaxFrames(workingFrames)
@@ -75,21 +90,25 @@ actual suspend fun processNightSight(
             NightSightAlgorithm.MEDIAN -> stackMedianFrames(workingFrames)
             NightSightAlgorithm.LAPLACIAN -> stackLaplacianFrames(workingFrames)
             NightSightAlgorithm.SIGMA_CLIP -> stackSigmaClipFrames(workingFrames)
-        } ?: run {
-            Log.e("NightSight", "Stacking returned null")
-            return@withContext null
         }
         track(stacked)
+        releaseAll(workingFrames)
 
         // 7. Brightness boost
+        ensureActive()
         val brightened = track(boostBrightness(stacked, brightnessBoost))
+        stacked.release()
 
-        // 8. CLAHE local contrast enhancement
+        // 8. CLAHE local contrast enhancement (releases brightened)
+        ensureActive()
         val enhanced = track(applyClahe(brightened))
 
         // 9. Save
-        saveResult(enhanced, isPreview, starTrail)
-    } catch (e: Exception) {
+        ensureActive()
+        saveResult(enhanced, isPreview, starTrail, images.first())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
         Log.e("NightSight", "Processing failed", e)
         null
     } finally {
@@ -101,9 +120,11 @@ actual suspend fun processNightSight(
 
 // ── Helper: Load frames ────────────────────────────────────────────
 
-private fun loadFrames(images: List<String>, isPreview: Boolean, maxPreviewSize: Int): List<Mat> {
+/** Returns the decoded, upright frames of [images], handing each to [track] as soon as it exists. */
+private suspend fun loadFrames(images: List<String>, isPreview: Boolean, maxPreviewSize: Int, track: (Mat) -> Mat): List<Mat> {
     val result = mutableListOf<Mat>()
     for (path in images) {
+        currentCoroutineContext().ensureActive()
         val opts = BitmapFactory.Options()
         if (isPreview) {
             opts.inJustDecodeBounds = true
@@ -115,8 +136,9 @@ private fun loadFrames(images: List<String>, isPreview: Boolean, maxPreviewSize:
         }
         val bitmap = decodeBitmap(path, opts) ?: continue
         val rgba = Mat(); Utils.bitmapToMat(bitmap, rgba); bitmap.recycle()
-        val rgb = Mat(); Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_BGRA2BGR); rgba.release()
-        result.add(rgb)
+        val rgb = Mat(); Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB); rgba.release()
+        val degrees = openExif(AndroidAppContext.applicationCtx, path)?.let(::exifRotation) ?: 0
+        result.add(track(rotateUpright(rgb, degrees)))
     }
     return result
 }
@@ -133,9 +155,9 @@ private fun loadDarkFrame(darkFramePath: String?): Mat? {
         val opts = BitmapFactory.Options()
         val bm = decodeBitmap(darkFramePath, opts) ?: return null
         val rgba = Mat(); Utils.bitmapToMat(bm, rgba); bm.recycle()
-        val rgb = Mat(); Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_BGRA2BGR); rgba.release()
+        val rgb = Mat(); Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB); rgba.release()
         Log.d("NightSight", "Dark frame loaded")
-        rgb
+        rotateUpright(rgb, openExif(AndroidAppContext.applicationCtx, darkFramePath)?.let(::exifRotation) ?: 0)
     } catch (e: Exception) {
         Log.e("NightSight", "Dark frame load failed", e)
         null
@@ -171,6 +193,21 @@ private fun subtractDarkFrame(validFrames: List<Mat>, darkFrame: Mat?): List<Mat
 
 // ── Lucky pre-filter: select sharpest frames ───────────────────────
 
+/**
+ * Returns the [keepFraction] of [images] during which the phone shook least, as their gyroscope traces recorded,
+ * in their original order, or `null` when any image has no trace.
+ *
+ * Claude: in the dark, noise looks like sharp detail, so the gyroscope judges blur better than the pixels can.
+ */
+private fun steadiestByGyro(images: List<String>, keepFraction: Float): List<String>? {
+    val shake = images.associateWith { shakeAngle(gyroTraceFor(it)) ?: return null }
+    val n = (images.size * keepFraction).toInt().coerceIn(1, images.size)
+    val kept = images.sortedBy { shake.getValue(it) }.take(n).toSet()
+    Log.d("NightSight", "Gyro lucky filter: kept $n of ${images.size}; shake (mrad) " +
+        images.joinToString { "%.2f%s".format(shake.getValue(it) * 1000, if (it in kept) "✓" else "") })
+    return images.filter { it in kept }
+}
+
 private fun luckySelect(frames: List<Mat>, keepFraction: Float): List<Mat> {
     val n = (frames.size * keepFraction).toInt().coerceAtLeast(1)
     if (n >= frames.size) return frames
@@ -182,14 +219,14 @@ private fun luckySelect(frames: List<Mat>, keepFraction: Float): List<Mat> {
     scores.sortedByDescending { it.score }.take(n).forEach {
         Log.d("NightSight", "Lucky selected frame ${it.index} score=${it.score}")
     }
-    val selected = scores.sortedByDescending { it.score }.take(n).map { frames[it.index].clone() }
+    val selected = scores.sortedByDescending { it.score }.take(n).map { frames[it.index] }
     Log.d("NightSight", "Lucky filter: ${frames.size} -> ${selected.size} frames")
     return selected
 }
 
 private fun computeSharpness(mat: Mat): Double {
     val gray = Mat()
-    Imgproc.cvtColor(mat, gray, Imgproc.COLOR_BGR2GRAY)
+    Imgproc.cvtColor(mat, gray, Imgproc.COLOR_RGB2GRAY)
     val lap = Mat()
     Imgproc.Laplacian(gray, lap, CvType.CV_64F)
     val m = Core.mean(lap)
@@ -204,16 +241,18 @@ private fun computeSharpness(mat: Mat): Double {
 
 // ── Stack: Average ─────────────────────────────────────────────────
 
-private fun stackAverageFrames(frames: List<Mat>): Mat {
-    val result = Mat.zeros(frames[0].size(), CvType.CV_32FC3)
-    val floatMats = frames.map { mat ->
-        val f = Mat(); mat.convertTo(f, CvType.CV_32FC3, 1.0 / 255.0); f
+private suspend fun stackAverageFrames(frames: List<Mat>): Mat {
+    val sum = Mat.zeros(frames[0].size(), CvType.CV_32FC3)
+    try {
+        for (frame in frames) {
+            currentCoroutineContext().ensureActive()
+            Imgproc.accumulate(frame, sum)
+        }
+        val result8 = Mat(); sum.convertTo(result8, CvType.CV_8UC3, 1.0 / frames.size)
+        return result8
+    } finally {
+        sum.release()
     }
-    for (fm in floatMats) Core.add(result, fm, result)
-    Core.multiply(result, Scalar(1.0 / frames.size), result)
-    val result8 = Mat(); result.convertTo(result8, CvType.CV_8UC3, 255.0)
-    floatMats.forEach { it.release() }; result.release()
-    return result8
 }
 
 // ── Stack: Max (star trail) ────────────────────────────────────────
@@ -272,57 +311,35 @@ private fun stackMedianFrames(frames: List<Mat>): Mat {
 
 // ── Stack: Laplacian Pyramid ───────────────────────────────────────
 
-private fun stackLaplacianFrames(frames: List<Mat>): Mat {
+private suspend fun stackLaplacianFrames(frames: List<Mat>): Mat {
     val levels = 4
-
-    val floatMats = frames.map { mat ->
-        val f = Mat(); mat.convertTo(f, CvType.CV_32FC3, 1.0 / 255.0); f
-    }
-
-    // Claude: catch releases these whatever step fails — releasing again on the success path is a no-op
-    val intermediates = mutableListOf<Mat>()
-
-    val result = try {
-        // Build resize-based Laplacian pyramids and average each level
-        val pyramids = floatMats.map { buildLaplacianPyramidResize(it, levels) }
-        intermediates.addAll(pyramids.flatten())
+    val blended = try {
         // Claude: averaging a linear pyramid level by level equals averaging the images, so reject outliers per level instead
-        val blended = mutableListOf<Mat>()
-        for (level in 0..levels) {
-            val clipped = sigmaClippedMean(pyramids.map { it[level] })
-            intermediates.add(clipped)
-            blended.add(clipped)
+        sigmaClippedMean(frames.size) { k ->
+            val f = Mat(); frames[k].convertTo(f, CvType.CV_32FC3, 1.0 / 255.0)
+            buildLaplacianPyramidResize(f, levels).also { f.release() }
         }
-
-        // Reconstruct
-        var current = blended.last().clone()
-        intermediates.add(current)
-        for (i in blended.size - 2 downTo 0) {
-            val up = Mat()
-            intermediates.add(up)
-            Imgproc.resize(current, up, blended[i].size(), 0.0, 0.0, Imgproc.INTER_LINEAR)
-            val reconstructed = Mat()
-            intermediates.add(reconstructed)
-            Core.add(up, blended[i], reconstructed)
-            current.release(); up.release()
-            current = reconstructed
-        }
-
-        pyramids.forEach { level -> level.forEach { it.release() } }
-        blended.forEach { it.release() }
-
-        val result8 = Mat(); current.convertTo(result8, CvType.CV_8UC3, 255.0)
-        current.release()
-        result8
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         Log.e("NightSight", "Laplacian pyramid failed, falling back to average", e)
-        intermediates.forEach { it.release() }
-        floatMats.forEach { it.release() }
         return stackAverageFrames(frames)
     }
 
-    floatMats.forEach { it.release() }
-    return result
+    // Reconstruct
+    var current = blended.last().clone()
+    for (i in blended.size - 2 downTo 0) {
+        val up = Mat()
+        Imgproc.resize(current, up, blended[i].size(), 0.0, 0.0, Imgproc.INTER_LINEAR)
+        Core.add(up, blended[i], up)
+        current.release()
+        current = up
+    }
+    blended.forEach { it.release() }
+
+    val result8 = Mat(); current.convertTo(result8, CvType.CV_8UC3, 255.0)
+    current.release()
+    return result8
 }
 
 private fun buildLaplacianPyramidResize(mat: Mat, levels: Int): List<Mat> {
@@ -352,134 +369,160 @@ private fun buildLaplacianPyramidResize(mat: Mat, levels: Int): List<Mat> {
 
 // ── Stack: Sigma-clipped mean ──────────────────────────────────────
 
-private fun stackSigmaClipFrames(frames: List<Mat>): Mat {
-    val floatMats = frames.map { mat ->
-        val f = Mat(); mat.convertTo(f, CvType.CV_32FC3, 1.0 / 255.0); f
+private suspend fun stackSigmaClipFrames(frames: List<Mat>): Mat {
+    val h = frames[0].rows()
+    val w = frames[0].cols()
+    val result = Mat(h, w, CvType.CV_8UC3)
+    // Claude: in bands of rows, like stackMedianFrames, so only a band of each frame is ever held as float
+    val bandRows = (4_000_000 / (w * frames.size)).coerceIn(1, h)
+    try {
+        var y = 0
+        while (y < h) {
+            val rows = min(bandRows, h - y)
+            val clipped = sigmaClippedMean(frames.size) { k ->
+                val band = frames[k].rowRange(y, y + rows)
+                listOf(Mat().also { band.convertTo(it, CvType.CV_32FC3, 1.0 / 255.0); band.release() })
+            }.single()
+            val target = result.rowRange(y, y + rows)
+            clipped.convertTo(target, CvType.CV_8UC3, 255.0)
+            target.release(); clipped.release()
+            y += rows
+        }
+    } catch (e: Throwable) {
+        result.release()
+        throw e
     }
-    val clipped = sigmaClippedMean(floatMats)
-    val result8 = Mat(); clipped.convertTo(result8, CvType.CV_8UC3, 255.0)
-    floatMats.forEach { it.release() }; clipped.release()
-    return result8
+    return result
 }
 
 /**
- * Returns the per-pixel mean of [mats] (same size, `CV_32F`) after discarding samples further than
- * [sigmas] standard deviations from the mean. Pixels where every sample is rejected keep the plain mean.
+ * Returns the per-pixel mean of [count] samples after discarding values further than [sigmas] standard deviations
+ * from the mean; pixels where every value is rejected keep the plain mean.
+ *
+ * [sample] makes sample `k` as a list of same-shaped `CV_32F` images (a frame, or its pyramid levels) and is called
+ * twice per sample; the images are released after use, so only one sample is held at a time.
  */
-private fun sigmaClippedMean(mats: List<Mat>, sigmas: Double = 2.0): Mat {
-    val n = mats.size.toDouble()
-    val mean = Mat.zeros(mats[0].size(), mats[0].type())
-    val meanSq = Mat.zeros(mats[0].size(), mats[0].type())
-    val tmp = Mat()
-    for (m in mats) {
-        Core.add(mean, m, mean)
-        Core.multiply(m, m, tmp)
-        Core.add(meanSq, tmp, meanSq)
+private suspend fun sigmaClippedMean(count: Int, sigmas: Double = 2.0, sample: (Int) -> List<Mat>): List<Mat> {
+    val n = count.toDouble()
+    val mean = mutableListOf<Mat>(); val limit = mutableListOf<Mat>()
+    val sum = mutableListOf<Mat>(); val kept = mutableListOf<Mat>()
+    val tmp = Mat(); val diff = Mat(); val keep = Mat(); val keepF = Mat()
+    try {
+        for (k in 0 until count) {
+            currentCoroutineContext().ensureActive()
+            val s = sample(k)
+            if (k == 0) for (m in s) {
+                mean.add(Mat.zeros(m.size(), m.type())); limit.add(Mat.zeros(m.size(), m.type()))
+                sum.add(Mat.zeros(m.size(), m.type())); kept.add(Mat.zeros(m.size(), m.type()))
+            }
+            for (i in s.indices) {
+                Core.add(mean[i], s[i], mean[i])
+                Core.multiply(s[i], s[i], tmp)
+                Core.add(limit[i], tmp, limit[i])
+            }
+            s.forEach { it.release() }
+        }
+        // limit = sigmas * sqrt(max(E[x²] − mean², 0)) + small epsilon
+        for (i in mean.indices) {
+            Core.multiply(mean[i], Scalar.all(1.0 / n), mean[i])
+            Core.multiply(limit[i], Scalar.all(1.0 / n), limit[i])
+            Core.multiply(mean[i], mean[i], tmp)
+            Core.subtract(limit[i], tmp, limit[i])
+            Core.max(limit[i], Scalar.all(0.0), limit[i])
+            Core.sqrt(limit[i], limit[i])
+            Core.multiply(limit[i], Scalar.all(sigmas), limit[i])
+            Core.add(limit[i], Scalar.all(1e-4), limit[i])
+        }
+        for (k in 0 until count) {
+            currentCoroutineContext().ensureActive()
+            val s = sample(k)
+            for (i in s.indices) {
+                Core.absdiff(s[i], mean[i], diff)
+                Core.compare(diff, limit[i], keep, Core.CMP_LE)
+                keep.convertTo(keepF, mean[i].type(), 1.0 / 255.0)
+                Core.multiply(s[i], keepF, tmp)
+                Core.add(sum[i], tmp, sum[i])
+                Core.add(kept[i], keepF, kept[i])
+            }
+            s.forEach { it.release() }
+        }
+        return mean.indices.map { i ->
+            val result = Mat()
+            Core.max(kept[i], Scalar.all(1e-6), keepF)
+            Core.divide(sum[i], keepF, result)
+            Core.compare(kept[i], Scalar.all(0.5), keep, Core.CMP_LT)
+            mean[i].copyTo(result, keep)
+            result
+        }
+    } finally {
+        (mean + limit + sum + kept).forEach { it.release() }
+        tmp.release(); diff.release(); keep.release(); keepF.release()
     }
-    Core.multiply(mean, Scalar.all(1.0 / n), mean)
-    Core.multiply(meanSq, Scalar.all(1.0 / n), meanSq)
-
-    // threshold = sigmas * sqrt(max(E[x²] − mean², 0)) + small epsilon
-    Core.multiply(mean, mean, tmp)
-    Core.subtract(meanSq, tmp, meanSq)
-    Core.max(meanSq, Scalar.all(0.0), meanSq)
-    Core.sqrt(meanSq, meanSq)
-    Core.multiply(meanSq, Scalar.all(sigmas), meanSq)
-    Core.add(meanSq, Scalar.all(1e-4), meanSq)
-
-    val sum = Mat.zeros(mean.size(), mean.type())
-    val count = Mat.zeros(mean.size(), mean.type())
-    val diff = Mat(); val keep = Mat(); val keepF = Mat()
-    for (m in mats) {
-        Core.absdiff(m, mean, diff)
-        Core.compare(diff, meanSq, keep, Core.CMP_LE)
-        keep.convertTo(keepF, mean.type(), 1.0 / 255.0)
-        Core.multiply(m, keepF, tmp)
-        Core.add(sum, tmp, sum)
-        Core.add(count, keepF, count)
-    }
-    val result = Mat()
-    Core.divide(sum, count, result)
-    val none = Mat()
-    Core.compare(count, Scalar.all(0.5), none, Core.CMP_LT)
-    mean.copyTo(result, none)
-
-    mean.release(); meanSq.release(); tmp.release(); sum.release(); count.release()
-    diff.release(); keep.release(); keepF.release(); none.release()
-    return result
 }
 
 // ── Brightness boost ───────────────────────────────────────────────
 
+/**
+ * Returns [stacked] brightened by [boost], which is a multiplier on the displayed (gamma-encoded) values.
+ *
+ * Above `1`, shadows get nearly the full gain while highlights roll off smoothly to white (extended Reinhard
+ * in linear light), so lights don't blow out the way a plain multiply clips them.
+ */
 private fun boostBrightness(stacked: Mat, boost: Float): Mat {
-    val f = Mat(); stacked.convertTo(f, CvType.CV_32F, 1.0 / 255.0)
-    Core.multiply(f, Scalar(boost.toDouble()), f)
-    Core.min(f, Scalar(1.0), f)
-    val result = Mat(); f.convertTo(result, CvType.CV_8UC3, 255.0)
-    f.release()
+    val gain = Math.pow(boost.toDouble(), 2.2)
+    val x = Mat(); stacked.convertTo(x, CvType.CV_32F, 1.0 / 255.0)
+    Core.pow(x, 2.2, x)
+    Core.multiply(x, Scalar.all(gain), x)
+    if (gain > 1.0) extendedReinhard(x, white = gain)
+    Core.min(x, Scalar.all(1.0), x)
+    Core.pow(x, 1.0 / 2.2, x)
+    val result = Mat(); x.convertTo(result, CvType.CV_8UC3, 255.0)
+    x.release()
     return result
+}
+
+/**
+ * Compresses the linear-light values of [x] in place with `x(1 + x/white²)/(1 + x)`.
+ *
+ * Dark values pass nearly unchanged, highlights roll off smoothly, and [white] maps exactly to `1`.
+ */
+internal fun extendedReinhard(x: Mat, white: Double) {
+    val num = Mat(); Core.multiply(x, x, num, 1.0 / (white * white))
+    Core.add(num, x, num)
+    val den = Mat(); Core.add(x, Scalar.all(1.0), den)
+    Core.divide(num, den, x)
+    num.release(); den.release()
 }
 
 // ── CLAHE enhancement ──────────────────────────────────────────────
 
 private fun applyClahe(mat: Mat): Mat {
     val lab = Mat()
-    Imgproc.cvtColor(mat, lab, Imgproc.COLOR_BGR2Lab)
+    Imgproc.cvtColor(mat, lab, Imgproc.COLOR_RGB2Lab)
     val labCh = mutableListOf<Mat>(); Core.split(lab, labCh)
     val clahe = Imgproc.createCLAHE(2.0, Size(8.0, 8.0))
     clahe.apply(labCh[0], labCh[0])
     Core.merge(labCh, lab)
-    val result = Mat(); Imgproc.cvtColor(lab, result, Imgproc.COLOR_Lab2BGR)
+    val result = Mat(); Imgproc.cvtColor(lab, result, Imgproc.COLOR_Lab2RGB)
     mat.release(); lab.release(); labCh.forEach { it.release() }
     return result
 }
 
 // ── Save ───────────────────────────────────────────────────────────
 
-private fun saveResult(enhanced: Mat, isPreview: Boolean, starTrail: Boolean): String? {
-    val context = AndroidAppContext.applicationCtx
+private fun saveResult(enhanced: Mat, isPreview: Boolean, starTrail: Boolean, source: String): String? {
     val bitmap = Bitmap.createBitmap(enhanced.cols(), enhanced.rows(), Bitmap.Config.ARGB_8888)
     Utils.matToBitmap(enhanced, bitmap)
-
-    val suffix = if (starTrail) "_trail" else ""
-    val filename = "nightsight${suffix}_${System.currentTimeMillis()}.jpg"
-
-    return if (isPreview) {
-        val previewFile = File(context.cacheDir, filename)
+    val name = if (starTrail) "nightsight_trail" else "nightsight"
+    val path = if (isPreview) {
+        val previewFile = File(AndroidAppContext.applicationCtx.cacheDir, "${name}_${System.currentTimeMillis()}.jpg")
         FileOutputStream(previewFile).use { bitmap.compress(Bitmap.CompressFormat.JPEG, 85, it) }
-        bitmap.recycle()
         previewFile.absolutePath
     } else {
-        try {
-            saveToMediaStore(context, bitmap, filename)
-        } catch (e: Exception) {
-            Log.e("NightSight", "MediaStore save failed, saving to cache", e)
-        }
-        val cacheFile = File(context.cacheDir, filename)
-        FileOutputStream(cacheFile).use { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-        bitmap.recycle()
-        cacheFile.absolutePath
+        // Claude: the frames are 8-bit JPEGs clipped at white, so no real highlight data exists; the gain map guesses it
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) attachGainmap(bitmap, null)
+        saveJpegToGallery(bitmap, name, source)
     }
-}
-
-private fun saveToMediaStore(context: android.content.Context, bitmap: Bitmap, filename: String) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, filename)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Prescent")
-            put(MediaStore.Images.Media.IS_PENDING, 1)
-        }
-        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-        if (uri != null) {
-            context.contentResolver.openOutputStream(uri)?.use { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-            values.clear(); values.put(MediaStore.Images.Media.IS_PENDING, 0)
-            context.contentResolver.update(uri, values, null, null)
-        }
-    } else {
-        val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Prescent").also { it.mkdirs() }
-        val f = File(dir, filename)
-        FileOutputStream(f).use { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-        android.media.MediaScannerConnection.scanFile(context, arrayOf(f.absolutePath), null, null)
-    }
+    bitmap.recycle()
+    return path
 }

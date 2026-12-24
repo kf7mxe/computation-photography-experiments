@@ -6,24 +6,25 @@ import platform.Foundation.NSOperationQueue
 import platform.UIKit.UIDevice
 import platform.UIKit.UIDeviceOrientation
 
-private fun UIDeviceOrientation.toDisplayOrientation(): DisplayOrientation? = when (this) {
-    UIDeviceOrientationPortrait, UIDeviceOrientationPortraitUpsideDown -> DisplayOrientation.Portrait
-    UIDeviceOrientationLandscapeLeft, UIDeviceOrientationLandscapeRight -> DisplayOrientation.Landscape
+private fun UIDeviceOrientation.degrees(): Int? = when (this) {
+    UIDeviceOrientationPortrait -> 0
+    UIDeviceOrientationLandscapeLeft -> 90
+    UIDeviceOrientationPortraitUpsideDown -> 180
+    UIDeviceOrientationLandscapeRight -> 270
     else -> null
 }
 
-private val _displayOrientation: Signal<DisplayOrientation> by lazy {
-    val initial = UIDevice.currentDevice.orientation.toDisplayOrientation() ?: DisplayOrientation.Portrait
-    val signal = Signal(initial)
+private val rotation: Signal<Int> by lazy {
+    val signal = Signal(UIDevice.currentDevice.orientation.degrees() ?: 0)
     NSNotificationCenter.defaultCenter.addObserverForName(
         name = UIDevice.orientationDidChangeNotification,
         `object` = null,
         queue = NSOperationQueue.mainQueue,
     ) { _ ->
-        UIDevice.currentDevice.orientation.toDisplayOrientation()?.let { signal.value = it }
+        UIDevice.currentDevice.orientation.degrees()?.let { signal.value = it }
     }
     UIDevice.currentDevice.beginGeneratingDeviceOrientationNotifications()
     signal
 }
 
-actual fun displayOrientation(): Signal<DisplayOrientation> = _displayOrientation
+actual fun deviceRotation(): Signal<Int> = rotation

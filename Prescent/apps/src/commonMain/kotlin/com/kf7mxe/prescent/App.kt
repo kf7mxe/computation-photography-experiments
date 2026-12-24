@@ -15,9 +15,17 @@ import com.kf7mxe.prescent.views.HomePage
 import com.kf7mxe.prescent.views.checkAppVersion
 import com.lightningkite.reactive.context.invoke
 import com.lightningkite.reactive.core.Signal
+import com.lightningkite.reactive.context.reactive
+import com.kf7mxe.prescent.utils.setNightVision
 
-val defaultTheme = Theme.flat2("default", Angle(0.55f))// brandBasedExperimental("bsa", normalBack = Color.white)
-val appTheme = Signal(defaultTheme)
+// Claude: true black so the camera preview stands out and OLED pixels switch off, with an amber accent like a camera's
+// focus and record lights
+fun prescentTheme(accentHex: String): Theme = Theme.clean(
+    id = "prescent$accentHex",
+    background = Color.black,
+    accent = Color.fromHexString(accentHex),
+)
+val appTheme = Signal(prescentTheme(accentStore.value))
 
 fun ViewWriter.app(navigator: PageNavigator, dialog: PageNavigator) {
     context.exceptionHandlers.installSmartHandlers()
@@ -25,6 +33,12 @@ fun ViewWriter.app(navigator: PageNavigator, dialog: PageNavigator) {
     context.exceptionHandlers.installLoggedOutErrors()
 
     checkAppVersion()
+    reactive { appTheme.value = prescentTheme(accentStore()) }
+    reactive {
+        val page = navigator.currentPage()
+        val nightSky = page is CameraPage && page.activeMode() in listOf("astro", "startrail")
+        setNightVision(nightVisionStore() == "always" || (nightVisionStore() == "auto" && nightSky))
+    }
 
     return appNav(navigator) {
         appName = "Prescent"

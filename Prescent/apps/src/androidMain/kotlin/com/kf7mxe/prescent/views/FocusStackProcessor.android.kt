@@ -9,7 +9,9 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import com.lightningkite.kiteui.views.AndroidAppContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.opencv.android.Utils
 import org.opencv.calib3d.Calib3d
@@ -32,6 +34,7 @@ actual suspend fun processFocusStack(
     exposureBalance: Boolean,
     showDepthMap: Boolean,
     refocusDepth: Float,
+    blurStrength: Float,
     hdrHybridFramesPerFocus: Int,
     pyramidLevels: Int
 ): String? = withContext(Dispatchers.IO) {
@@ -57,6 +60,7 @@ actual suspend fun processFocusStack(
 
     try {
         for (path in images) {
+            ensureActive()
             val opts = BitmapFactory.Options()
             if (isPreview) {
                 opts.inJustDecodeBounds = true
@@ -71,24 +75,27 @@ actual suspend fun processFocusStack(
             val rgb = Mat()
             Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB)
             rgba.release()
-            frameMats.add(rgb)
+            frameMats.add(rotateUpright(rgb, openExif(context, path)?.let(::exifRotation) ?: 0))
         }
         if (frameMats.size < 2) return@withContext null
 
         // Exposure balance (pre-alignment)
+        ensureActive()
         balancedMats = if (exposureBalance) {
             exposureBalanceFrames(frameMats)
         } else frameMats
 
         // Alignment
+        ensureActive()
         alignedFrames = alignFocusFrames(balancedMats, alignmentMethod)
 
         // Parse refocusDepth for interactive refocus
         val depthFraction = refocusDepth.toDouble().coerceIn(0.0, 1.0)
 
+        ensureActive()
         result8 = when (algorithm) {
             "Depth Map" -> generateDepthMap(alignedFrames, showDepthMap)
-            "Interactive Refocus" -> interactiveRefocus(alignedFrames, depthFraction)
+            "Portrait / Refocus" -> portraitRefocus(alignedFrames, depthFraction, blurStrength.toDouble())
             "Exposure Balanced" -> standardFocusStack(alignedFrames, pyramidLevels, gaussianBlurWeightMaps = true)
             "Feature Align", "Feature" -> standardFocusStack(alignedFrames, pyramidLevels, gaussianBlurWeightMaps = true)
             "HDR Hybrid" -> if (hdrHybridFramesPerFocus > 1) {
@@ -111,6 +118,7 @@ actual suspend fun processFocusStack(
         }; balancedMats = null
         alignedFrames?.forEach { it.release() }; alignedFrames = null
 
+        ensureActive()
         val filename = "focusstack_${System.currentTimeMillis()}.jpg"
         val savedPath = if (isPreview) {
             val f = File(context.cacheDir, filename)
@@ -118,16 +126,15 @@ actual suspend fun processFocusStack(
             resultBitmap.recycle(); resultBitmap = null
             f.absolutePath
         } else {
-            // saveToGallery writes a cache copy for display and returns its absolute path.
-            val galleryPath = saveToGallery(context, resultBitmap, "focusstack")
+            val galleryPath = saveJpegToGallery(resultBitmap, "focusstack", images.first())
             resultBitmap.recycle(); resultBitmap = null
             galleryPath
         }
         Log.d(TAG, "Complete: $savedPath")
         savedPath
-    } catch (e: OutOfMemoryError) {
-        Log.e(TAG, "Focus stack OOM", e); null
-    } catch (e: Exception) {
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
         Log.e(TAG, "Focus stack failed", e); null
     } finally {
         releaseTracked()
@@ -161,7 +168,8 @@ private fun buildPyramid(img: Mat, levels: Int): PyramidStack {
     return PyramidStack(g, l)
 }
 
-private fun multiScalePyramidStack(frames: List<Mat>, levels: Int): Mat {
+private fun multiScalePyramidStack(frames: List<Mat>, pyramidLevels: Int): Mat {
+    val levels = pyramidLevels.coerceAtLeast(1)
     Log.d(TAG, "Multi-scale pyramid stack, $levels levels")
     // Claude: pyramids must be float; 8-bit subtract clips negative Laplacian values and mixes depths with the 32F masks below
     val grays = frames.map { m ->
@@ -173,6 +181,8 @@ private fun multiScalePyramidStack(frames: List<Mat>, levels: Int): Mat {
 
     // For each level, pick the sharpest Laplacian pixel across frames
     val mergedLaplace = mutableListOf<Mat>()
+    // Claude: which frame won each full-size pixel; the colour is taken from that same frame
+    var choice = Mat()
     for (level in 0 until levels) {
         val h = pyramids[0].laplace[level].rows()
         val w = pyramids[0].laplace[level].cols()
@@ -202,7 +212,8 @@ private fun multiScalePyramidStack(frames: List<Mat>, levels: Int): Mat {
             frameMask.release(); contribution.release()
         }
         mergedLaplace.add(merged)
-        best.release(); bestIdx.release()
+        best.release()
+        if (level == 0) choice = bestIdx else bestIdx.release()
     }
 
     // Reconstruct
@@ -213,11 +224,19 @@ private fun multiScalePyramidStack(frames: List<Mat>, levels: Int): Mat {
         recon.release(); recon = temp; up.release()
     }
 
-    // Apply luminance ratio to color from first frame
-    val firstColor = Mat(); frames[0].convertTo(firstColor, CvType.CV_32F, 1.0 / 255.0)
-    val colorLum = Mat(); Imgproc.cvtColor(firstColor, colorLum, Imgproc.COLOR_RGB2GRAY)
+    // Apply luminance ratio to the colour of the frame each pixel was chosen from
+    val color = Mat.zeros(frames[0].size(), CvType.CV_32FC3)
+    for (fi in frames.indices) {
+        val mask = Mat(); Core.compare(choice, Scalar(fi.toDouble()), mask, Core.CMP_EQ)
+        val frameColor = Mat(); frames[fi].convertTo(frameColor, CvType.CV_32F, 1.0 / 255.0)
+        frameColor.copyTo(color, mask)
+        mask.release(); frameColor.release()
+    }
+    choice.release()
+    val colorLum = Mat(); Imgproc.cvtColor(color, colorLum, Imgproc.COLOR_RGB2GRAY)
+    Core.max(colorLum, Scalar(1e-6), colorLum)
     val ratio = Mat(); Core.divide(recon, colorLum, ratio)
-    val ch = mutableListOf<Mat>(); Core.split(firstColor, ch)
+    val ch = mutableListOf<Mat>(); Core.split(color, ch)
     for (c in ch) { Core.multiply(c, ratio, c); Core.max(c, Scalar(0.0), c); Core.min(c, Scalar(1.0), c) }
     val resultF = Mat(); Core.merge(ch, resultF)
     val out = Mat(); resultF.convertTo(out, CvType.CV_8UC3, 255.0)
@@ -225,7 +244,7 @@ private fun multiScalePyramidStack(frames: List<Mat>, levels: Int): Mat {
     grays.forEach { it.release() }
     pyramids.forEach { p -> p.gauss.forEach { it.release() }; p.laplace.forEach { it.release() } }
     mergedLaplace.forEach { it.release() }; recon.release()
-    firstColor.release(); colorLum.release(); ratio.release()
+    color.release(); colorLum.release(); ratio.release()
     ch.forEach { it.release() }; resultF.release()
     return out
 }
@@ -282,70 +301,39 @@ private fun generateDepthMap(frames: List<Mat>, showColor: Boolean): Mat {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// 3. Interactive Refocus (blend weighted by distance from focal plane)
+// 3. Portrait refocus (depth from focus + synthetic lens blur)
 // ═════════════════════════════════════════════════════════════════════════════
 
-private fun interactiveRefocus(frames: List<Mat>, focalDepth: Double): Mat {
-    Log.d(TAG, "Interactive refocus at depth=$focalDepth")
-    val numFrames = frames.size
-    if (numFrames < 2) return frames[0].clone()
-
+/**
+ * Returns the stack refocused at [focalDepth] (0 = nearest frame's focus, 1 = farthest) with a synthetic lens blur
+ * that grows with distance from that plane, up to a disc of [strength] × 1/40 of the width.
+ *
+ * Depth comes from which frame is sharpest at each pixel; see [portraitBlur] for the rest.
+ */
+private fun portraitRefocus(frames: List<Mat>, focalDepth: Double, strength: Double): Mat {
+    val n = frames.size
     val h = frames[0].rows(); val w = frames[0].cols()
-    val grays = frames.map { m -> val g = Mat(); Imgproc.cvtColor(m, g, Imgproc.COLOR_RGB2GRAY); g }
-    val laplacians = grays.map { g ->
-        val lap = Mat(); Imgproc.Laplacian(g, lap, CvType.CV_32F)
-        val absLap = Mat(); Core.absdiff(lap, Scalar.all(0.0), absLap); lap.release()
-        Imgproc.GaussianBlur(absLap, absLap, Size(11.0, 11.0), 3.0)
-        absLap
+    val sigma = maxOf(2.0, w / 300.0)
+    val depth = Mat.zeros(h, w, CvType.CV_32F)
+    val best = Mat.zeros(h, w, CvType.CV_32F)
+    for ((i, frame) in frames.withIndex()) {
+        val gray = Mat(); Imgproc.cvtColor(frame, gray, Imgproc.COLOR_RGB2GRAY)
+        val response = Mat(); Imgproc.Laplacian(gray, response, CvType.CV_32F)
+        Core.absdiff(response, Scalar.all(0.0), response)
+        Imgproc.GaussianBlur(response, response, Size(0.0, 0.0), sigma)
+        val better = Mat(); Core.compare(response, best, better, Core.CMP_GT)
+        depth.setTo(Scalar.all(i / (n - 1).toDouble()), better)
+        response.copyTo(best, better)
+        gray.release(); response.release(); better.release()
     }
 
-    // Estimate per-pixel depth (same as depth map)
-    val depthIndex = Mat.zeros(h, w, CvType.CV_32F)
-    val maxResp = Mat.zeros(h, w, CvType.CV_32F)
-    for (fi in laplacians.indices) {
-        val mask = Mat()
-        Core.compare(laplacians[fi], maxResp, mask, Core.CMP_GT)
-        val idxMat = Mat(h, w, CvType.CV_32F, Scalar((fi.toDouble() / (numFrames - 1))))
-        idxMat.copyTo(depthIndex, mask)
-        laplacians[fi].copyTo(maxResp, mask)
-        mask.release(); idxMat.release()
-    }
-    Imgproc.GaussianBlur(depthIndex, depthIndex, Size(25.0, 25.0), 6.0)
-
-    // Weight each frame by Gaussian centered at focalDepth
-    val sigma = 1.0 / (numFrames - 1).coerceAtLeast(1)
-    val weights = mutableListOf<Mat>()
-    var sumW = Mat.zeros(h, w, CvType.CV_32F)
-    for (fi in frames.indices) {
-        val idealDepth = fi.toDouble() / (numFrames - 1)
-        val diff = Mat(); Core.subtract(depthIndex, Scalar(idealDepth), diff)
-        val sq = Mat(); Core.multiply(diff, diff, sq)
-        val wMat = Mat()
-        val negHalfSigmaSq = -1.0 / (2.0 * sigma * sigma)
-        Core.multiply(sq, Scalar(negHalfSigmaSq), wMat)
-        Core.exp(wMat, wMat)
-        Core.add(wMat, Scalar(1e-6), wMat)
-        weights.add(wMat)
-        Core.add(sumW, wMat, sumW)
-        diff.release(); sq.release()
-    }
-
-    val resultF = Mat.zeros(h, w, CvType.CV_32FC3)
-    for (fi in frames.indices) {
-        val normW = Mat(); Core.divide(weights[fi], sumW, normW)
-        val fFloat = Mat(); frames[fi].convertTo(fFloat, CvType.CV_32F, 1.0 / 255.0)
-        val ch = mutableListOf<Mat>(); Core.split(fFloat, ch)
-        for (c in ch) Core.multiply(c, normW, c)
-        Core.merge(ch, fFloat)
-        Core.add(resultF, fFloat, resultF)
-        normW.release(); fFloat.release(); ch.forEach { it.release() }
-    }
-    Core.min(resultF, Scalar(1.0), resultF)
-    val out = Mat(); resultF.convertTo(out, CvType.CV_8UC3, 255.0)
-
-    grays.forEach { it.release() }; laplacians.forEach { it.release() }
-    depthIndex.release(); maxResp.release()
-    weights.forEach { it.release() }; sumW.release(); resultF.release()
+    // Claude: confidence is how strongly the sharpest frame responded
+    val threshold = Core.mean(best).`val`[0] * 0.5 + 1e-3
+    val confidence = Mat(); Core.multiply(best, Scalar.all(1 / threshold), confidence)
+    Core.min(confidence, Scalar.all(1.0), confidence)
+    val sharp = multiScalePyramidStack(frames, 4)
+    val out = portraitBlur(sharp, depth, confidence, focalDepth, strength)
+    listOf(depth, best, confidence, sharp).forEach { it.release() }
     return out
 }
 
@@ -527,36 +515,4 @@ private fun focusStackBlend(frames: List<Mat>, weights: List<Mat>): Mat {
     val out = Mat(); resultFloat.convertTo(out, CvType.CV_8UC3, 255.0)
     resultFloat.release()
     return out
-}
-
-// ═════════════════════════════════════════════════════════════════════════════
-// Save helper
-// ═════════════════════════════════════════════════════════════════════════════
-
-private fun saveToGallery(context: android.content.Context, bitmap: Bitmap, tag: String): String? {
-    val filename = "${tag}_${System.currentTimeMillis()}.jpg"
-    try {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, filename)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Prescent")
-                put(MediaStore.Images.Media.IS_PENDING, 1)
-            }
-            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            if (uri != null) {
-                context.contentResolver.openOutputStream(uri)?.use { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-                values.clear(); values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                context.contentResolver.update(uri, values, null, null)
-            }
-        } else {
-            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Prescent").also { it.mkdirs() }
-            val f = File(dir, filename)
-            FileOutputStream(f).use { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-            android.media.MediaScannerConnection.scanFile(context, arrayOf(f.absolutePath), null, null)
-        }
-    } catch (e: Exception) { Log.e(TAG, "save failed", e) }
-    val cacheFile = File(context.cacheDir, filename)
-    FileOutputStream(cacheFile).use { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-    return cacheFile.absolutePath
 }

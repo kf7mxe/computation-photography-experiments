@@ -8,6 +8,7 @@ expect suspend fun processFocusStack(
     exposureBalance: Boolean = false,
     showDepthMap: Boolean = false,
     refocusDepth: Float = 0.5f,
+    blurStrength: Float = 0.5f,
     hdrHybridFramesPerFocus: Int = 0,
     pyramidLevels: Int = 4
 ): String?

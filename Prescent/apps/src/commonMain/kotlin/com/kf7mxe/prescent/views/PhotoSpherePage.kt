@@ -33,41 +33,27 @@ class PhotoSpherePage(
 
     override fun ElementWriter.CanAddTheme.render() {
         col {
-            padded.row {
-                button {
+            if (frames.isEmpty()) {
+                padded.button {
                     icon(Icon.arrowBack, "Back")
                     onClick { GlobalNavigator.main.goBack() }
                 }
-                centered.expanding.h2 { content = "Photo Sphere" }
-            }
-
-            if (frames.isEmpty()) {
                 centered.expanding.text("No images to stitch.")
                 return@col
             }
 
-            expanding.scrolling.col {
-                // ── Input frame grid ──────────────────────────────────────
-                padded.scrolling.row {
-                    frames.forEach { path ->
-                        sizedBox(SizeConstraints(width = 4.rem, height = 4.rem)).image {
-                            source = localImage(path)
-                        }
-                    }
-                }
-
-                card.padded.col {
-                    h2 { content = "Stitch Info" }
-                    text { ::content { "${frames.size} frames to stitch" } }
-                    row {
-                        expanding.text("Correct close objects")
-                        switch { checked bind sphereParallaxStore }
-                    }
-                    subtext("Bends each photo slightly at the seams so nearby furniture lines up. Leave off outdoors or for far scenes.")
-                }
-
-                // ── Result Preview ────────────────────────────────────────
-                sizedBox(SizeConstraints(minHeight = 20.rem)).frame {
+            processingFrame(
+                title = "Photo Sphere",
+                saving = isProcessing,
+                canSave = { true },
+                onSave = { processInternal(fullSize = true) },
+                success = { if (saveSuccess()) "✓ Saved to gallery!" else null },
+                error = error,
+                original = { frames.first() },
+                // Claude: no crop tools; the result is a 360° panorama that must stay whole
+                snapshot = { sphereParallaxStore.value },
+                restore = { sphereParallaxStore.value = it as Boolean },
+                preview = {
                     image {
                         reactive {
                             val full = resultPath()
@@ -92,35 +78,39 @@ class PhotoSpherePage(
                     }
 
                     shownWhen {
-                        !isProcessing() && !previewProcessing() && previewPath() == null && resultPath() == null
+                        !isProcessing() && !previewProcessing() && previewPath() == null && resultPath() == null && error() == null
                     }.frame {
-                        centered.text("Press \"Stitch All\" to create panorama")
+                        centered.text("Press \"Save\" to create the panorama")
                     }
-                }
+                },
+                settings = {
+                    expanding.scrolling.col {
+                        shownWhen { resultPath() != null }.button {
+                            text("Open 360° viewer")
+                            onClick { resultPath.value?.let { GlobalNavigator.main.navigate(SphereViewerPage(it)) } }
+                        }
 
-                // ── 360° viewer ──────────────────────────────────────────
-                shownWhen { resultPath() != null }.button {
-                    text("Open 360° viewer")
-                    onClick { resultPath.value?.let { GlobalNavigator.main.navigate(SphereViewerPage(it)) } }
-                }
+                        card.padded.col {
+                            h2 { content = "Stitch Info" }
+                            text { ::content { "${frames.size} frames to stitch" } }
+                            row {
+                                expanding.text("Correct close objects")
+                                switch { checked bind sphereParallaxStore }
+                            }
+                            subtext("Bends each photo slightly at the seams so nearby furniture lines up. Leave off outdoors or for far scenes.")
+                        }
 
-                // ── Error ────────────────────────────────────────────────
-                shownWhen { error() != null }.frame {
-                    centered.card.padded.text { ::content { error() ?: "" } }
-                }
-
-                // ── Save Success ──────────────────────────────────────────
-                shownWhen { saveSuccess() }.frame {
-                    centered.card.padded.text("✓ Saved to gallery!")
-                }
-
-                // ── Stitch Button ─────────────────────────────────────────
-                padded.important.button {
-                    text { ::content { if (isProcessing()) "Stitching..." else "Stitch All" } }
-                    ::enabled { !isProcessing() }
-                    onClick { processInternal(fullSize = true) }
-                }
-            }
+                        // ── Input frame grid ──────────────────────────────────────
+                        padded.scrolling.row {
+                            frames.forEach { path ->
+                                sizedBox(SizeConstraints(width = 4.rem, height = 4.rem)).image {
+                                    source = localImage(path)
+                                }
+                            }
+                        }
+                    }
+                },
+            )
 
             // Auto-preview
             reactive {
@@ -128,10 +118,11 @@ class PhotoSpherePage(
                 if (frames.size >= 2) {
                     // A settings change invalidates the saved full-size result shown above.
                     resultPath.value = null
+                    saveSuccess.value = false
                     previewJob?.cancel()
                     previewJob = launch {
                         delay(PREVIEW_DEBOUNCE_MS)
-                        // Claude: the cancelled preview stops at its next frame; wait for it, or this run would be skipped
+                        // Claude: a cancelled preview only stops at its next check; wait for it, so this run shows the newest settings
                         while (previewProcessing.value) delay(100)
                         processInternal(fullSize = false)
                     }
@@ -164,6 +155,7 @@ class PhotoSpherePage(
                 else error.value = "Processing failed — no result produced"
             } else {
                 previewPath.value = result
+                if (result == null) error.value = "Couldn't stitch these frames into a panorama"
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e

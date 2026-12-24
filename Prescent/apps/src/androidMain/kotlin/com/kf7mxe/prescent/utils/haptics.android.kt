@@ -31,3 +31,30 @@ actual fun performHapticFeedback(intensity: HapticIntensity) {
         vibrator.vibrate(duration)
     }
 }
+
+private val shutterSound by lazy { android.media.MediaActionSound().apply { load(android.media.MediaActionSound.SHUTTER_CLICK) } }
+
+actual fun playShutterSound() = shutterSound.play(android.media.MediaActionSound.SHUTTER_CLICK)
+
+actual fun openAppSettings() {
+    val activity = AndroidAppContext.activityCtx ?: return
+    activity.startActivity(
+        android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+            .setData(android.net.Uri.fromParts("package", activity.packageName, null))
+    )
+}
+
+actual fun setNightVision(on: Boolean) {
+    val root = AndroidAppContext.activityCtx?.window?.decorView ?: return
+    if (!on) return root.setLayerType(android.view.View.LAYER_TYPE_NONE, null)
+    // Claude: every colour becomes its brightness, drawn in red at 70% so the screen also dims
+    val red = android.graphics.ColorMatrix(floatArrayOf(
+        0.21f, 0.5f, 0.07f, 0f, 0f,
+        0f, 0f, 0f, 0f, 0f,
+        0f, 0f, 0f, 0f, 0f,
+        0f, 0f, 0f, 1f, 0f,
+    ))
+    root.setLayerType(android.view.View.LAYER_TYPE_HARDWARE, android.graphics.Paint().apply {
+        colorFilter = android.graphics.ColorMatrixColorFilter(red)
+    })
+}

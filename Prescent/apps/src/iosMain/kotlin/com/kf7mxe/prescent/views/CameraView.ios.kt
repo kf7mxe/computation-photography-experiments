@@ -23,6 +23,7 @@ actual fun ElementWriter.cameraView(
     isSpatial: Signal<Boolean>,
     spatialCaptureTrigger: Signal<Int>,
     onSpatialCaptured: ((List<String>) -> Unit)?,
+    spatialHint: Signal<String?>,
     isSphere3d: Signal<Boolean>,
     sphere3dTrigger: Signal<Int>,
     sphere3dProgress: Signal<Float>,
@@ -34,6 +35,9 @@ actual fun ElementWriter.cameraView(
     sphereFov: Signal<Pair<Float, Float>>,
     sphereAutoCapture: Signal<Boolean>,
     sphereGhostFrames: Signal<List<SphereGhostFrame>>,
+    nightSky: NightSkyCapture?,
+    extra: ExtraCapture?,
+    photo: PhotoOptions?,
     isQuadBayer: Signal<Boolean>,
     quadBayerFrameCount: Signal<Int>,
     quadBayerAlgorithm: Signal<QuadBayerAlgorithm>,
@@ -42,7 +46,10 @@ actual fun ElementWriter.cameraView(
     quadBayerPipeToNightSight: Signal<Boolean>,
     quadBayerSaveDng: Signal<Boolean>,
     quadBayerSmartSelection: Signal<Boolean>,
-    onQuadBayerCaptured: ((List<String>) -> Unit)?
+    onQuadBayerCaptured: ((List<String>) -> Unit)?,
+    pro: ProControls?,
+    timelapse: TimelapseCapture?,
+    photoRaw: Signal<Boolean>,
 ) {
     text("Camera View (iOS — coming soon)")
 }

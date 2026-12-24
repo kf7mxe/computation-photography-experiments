@@ -5,13 +5,19 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.media.ExifInterface
 import android.util.Log
+import com.lightningkite.kiteui.views.AndroidAppContext
 import org.opencv.android.Utils
 import org.opencv.core.Mat
 import org.opencv.imgproc.Imgproc
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import kotlin.math.abs
 import kotlin.math.atan
 import kotlin.math.ceil
@@ -28,8 +34,11 @@ import kotlin.math.tan
 actual suspend fun processSphere3d(frameDir: String, eyeAngleDeg: Double, maxPreviewSize: Int): Sphere3dResult? =
     withContext(Dispatchers.IO) {
         try {
-            buildStereoSphere(File(frameDir), eyeAngleDeg, maxPreviewSize > 0)
-        } catch (e: Exception) {
+            buildStereoSphere(File(frameDir), eyeAngleDeg, maxPreviewSize > 0, coroutineContext.job)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            // Claude: Throwable, so running out of memory at full size reports a failure instead of crashing the app
             Log.e("Sphere3d", "Processing failed", e)
             null
         }
@@ -39,7 +48,7 @@ private class Shot(val file: File, val yaw: Double, val axes: DoubleArray)
 
 private class Frame(val pixels: IntArray, val width: Int, val height: Int)
 
-private fun buildStereoSphere(dir: File, eyeAngleDeg: Double, isPreview: Boolean): Sphere3dResult? {
+private fun buildStereoSphere(dir: File, eyeAngleDeg: Double, isPreview: Boolean, job: Job): Sphere3dResult? {
     // orientations.txt: "fov <long-side degrees>", then "<file> <azimuth> <pitch> <roll>" per frame
     val lines = File(dir, "orientations.txt").readLines().filter { it.isNotBlank() }
     val fovDeg = lines.first().split(" ")[1].toDouble()
@@ -65,15 +74,17 @@ private fun buildStereoSphere(dir: File, eyeAngleDeg: Double, isPreview: Boolean
 
     val sampleSize = if (isPreview) 2 else 1
     fun load(shot: Shot): Frame {
-        val bmp = BitmapFactory.decodeFile(shot.file.path, BitmapFactory.Options().apply { inSampleSize = sampleSize })
+        job.ensureActive()
+        val bmp = decodeSharp(shot.file.path, sampleSize, sharpen = !isPreview) ?: error("Can't decode ${shot.file.name}")
         val pixels = IntArray(bmp.width * bmp.height)
         bmp.getPixels(pixels, 0, bmp.width, 0, 0, bmp.width, bmp.height)
         return Frame(pixels, bmp.width, bmp.height).also { bmp.recycle() }
     }
 
-    val first = load(shots.first())
-    val f = (maxOf(first.width, first.height) / 2.0) / tan(Math.toRadians(fovDeg / 2))
-    val cx = first.width / 2.0; val cy = first.height / 2.0
+    var current: Frame? = load(shots.first())
+    val frameW = current!!.width; val frameH = current.height
+    val f = (maxOf(frameW, frameH) / 2.0) / tan(Math.toRadians(fovDeg / 2))
+    val cx = frameW / 2.0; val cy = frameH / 2.0
 
     val eqW = if (isPreview) 2048 else 4096; val eqH = eqW / 2
     // Only the band the frames can reach is stored
@@ -102,12 +113,13 @@ private fun buildStereoSphere(dir: File, eyeAngleDeg: Double, isPreview: Boolean
         return lerpColor(lerpColor(fr.pixels[i], fr.pixels[i + 1], tx), lerpColor(fr.pixels[i + fr.width], fr.pixels[i + fr.width + 1], tx), ty)
     }
 
-    var current = first
     for (k in shots.indices) {
         val a = shots[k]
         val isLast = k == shots.lastIndex
         val b = if (isLast) shots.first() else shots[k + 1]
-        val next = if (isLast) first else load(b)
+        val frameA = current!!
+        // Claude: the last bracket decodes the first frame again rather than keeping a third frame in memory all along
+        val next = load(b)
         // The last bracket closes the loop back to the first frame, one turn later
         val yawA = a.yaw; val yawB = if (isLast) b.yaw + 360 else b.yaw
         for ((e, eye) in eyes.withIndex()) {
@@ -121,7 +133,7 @@ private fun buildStereoSphere(dir: File, eyeAngleDeg: Double, isPreview: Boolean
                 val col = Math.floorMod(c, eqW)
                 for (r in 0 until bandH) {
                     val dx = sinLon * cosLat[r]; val dy = sinLat[r]; val dz = cosLon * cosLat[r]
-                    val pa = sample(current, a.axes, dx, dy, dz)
+                    val pa = sample(frameA, a.axes, dx, dy, dz)
                     val pb = sample(next, b.axes, dx, dy, dz)
                     val color = when {
                         pa != null && pb != null -> lerpColor(pa, pb, t)
@@ -134,11 +146,16 @@ private fun buildStereoSphere(dir: File, eyeAngleDeg: Double, isPreview: Boolean
         }
         current = next
     }
+    // Claude: a full-size frame is ~48 MB; let it go before the flat fill and the eye images need the memory
+    current = null
 
     // Each eye as a full sphere: the flat fill where there is one, the stereo band over it fading out toward its edges
-    val flat = stitchFlatFill(dir, raw, unwrapped.map { it.yaw }, fovDeg, sampleSize, isPreview)
+    // Claude: the flat fill doesn't depend on the eye angle, so slider moves reuse the last preview's
+    val cached = previewFlatFill?.takeIf { isPreview && it.first == dir }
+    val flat = if (cached != null) cached.second
+        else stitchFlatFill(dir, raw, unwrapped.map { it.yaw }, fovDeg, sampleSize, isPreview, job).also { if (isPreview) previewFlatFill = dir to it }
     val latFull = Math.toDegrees(atan(maxOf(cx, cy) / f)) - maxPitch - 2
-    val eyesFull = outputs.map { band ->
+    fun eyeSphere(band: IntArray): IntArray {
         val full = flat?.pixels?.copyOf() ?: IntArray(eqW * eqH) { Color.BLACK }
         for (r in 0 until bandH) {
             val lat = 90 - (bandTop + r).toDouble() / eqH * 180
@@ -152,7 +169,7 @@ private fun buildStereoSphere(dir: File, eyeAngleDeg: Double, isPreview: Boolean
                 full[i] = if (weight == 1.0 || full[i] == Color.BLACK) stereo else lerpColor(full[i], stereo, weight)
             }
         }
-        full
+        return full
     }
     val rowFilledFull = BooleanArray(eqH) { row ->
         val r = row - bandTop
@@ -165,6 +182,7 @@ private fun buildStereoSphere(dir: File, eyeAngleDeg: Double, isPreview: Boolean
     val croppedH = bottom - top + 1
     val timestamp = System.currentTimeMillis()
     val quality = if (isPreview) 85 else 95
+    val source = shots.first().file.path
     val heading = raw[0][1].toFloat()
     fun eyeJpeg(out: IntArray): ByteArray {
         val bmp = Bitmap.createBitmap(out, top * eqW, eqW, eqW, croppedH, Bitmap.Config.ARGB_8888)
@@ -172,24 +190,36 @@ private fun buildStereoSphere(dir: File, eyeAngleDeg: Double, isPreview: Boolean
         bmp.recycle()
         return withPhotoSphereXmp(jpeg, eqW, eqH, top, croppedH, heading)
     }
-    val leftPath = saveOutputImage(eyeJpeg(eyesFull[0]), "PANO3D_$timestamp.jpg", isPreview)
+    // Left eye on top, full 2:1 equirect per eye; the _TB_360 suffix is how VR players spot the layout
+    val tb = if (isPreview) null else Bitmap.createBitmap(eqW, eqH * 2, Bitmap.Config.ARGB_8888)
+    // Claude: one eye at a time, since two full-size eye spheres at once are ~70 MB
+    val leftPath = eyeSphere(outputs[0]).let { eye ->
+        tb?.setPixels(eye, 0, eqW, 0, 0, eqW, eqH)
+        saveOutputImage(eyeJpeg(eye), "PANO3D_$timestamp.jpg", isPreview, source)
+    }
     val rightPath = rightEyePath(leftPath)!!
-    File(rightPath).writeBytes(eyeJpeg(eyesFull[1]))
+    eyeSphere(outputs[1]).let { eye ->
+        tb?.setPixels(eye, 0, eqW, 0, eqH, eqW, eqH)
+        File(rightPath).writeBytes(eyeJpeg(eye))
+    }
 
-    if (!isPreview) {
-        // Left eye on top, full 2:1 equirect per eye; the _TB_360 suffix is how VR players spot the layout
-        val tb = Bitmap.createBitmap(eqW, eqH * 2, Bitmap.Config.ARGB_8888)
-        tb.setPixels(eyesFull[0], 0, eqW, 0, 0, eqW, eqH)
-        tb.setPixels(eyesFull[1], 0, eqW, 0, eqH, eqW, eqH)
-        val jpeg = ByteArrayOutputStream().use { tb.compress(Bitmap.CompressFormat.JPEG, 92, it); it.toByteArray() }
+    if (tb != null) {
+        val file = File(AndroidAppContext.applicationCtx.cacheDir, "PANO3D_${timestamp}_TB_360.jpg")
+        FileOutputStream(file).use { tb.compress(Bitmap.CompressFormat.JPEG, 92, it) }
         tb.recycle()
-        saveJpegToGallery(jpeg, "PANO3D_${timestamp}_TB_360.jpg", "Prescent/PhotoSphere3D")
+        copyPhotoInfo(source, file)
+        publishJpeg(file, "Prescent/PhotoSphere3D", source)
+        file.delete()
     }
     Log.d("Sphere3d", "Stereo sphere complete: $leftPath")
     return Sphere3dResult(leftPath, rightPath)
 }
 
 private class FlatSphere(val pixels: IntArray, val coveredTop: Int, val coveredBottom: Int)
+
+/** The flat fill of the last previewed capture folder; one preview-size sphere is ~8 MB. */
+@Volatile
+private var previewFlatFill: Pair<File, FlatSphere?>? = null
 
 /**
  * Returns a flat (mono) sphere from the ceiling and floor frames in fill.txt plus a ring of spin frames that ties
@@ -198,7 +228,7 @@ private class FlatSphere(val pixels: IntArray, val coveredTop: Int, val coveredB
  * The first spin frame goes first so the stitch shares the stereo band's heading reference.
  */
 private fun stitchFlatFill(
-    dir: File, spin: List<List<String>>, spinYaw: List<Double>, fovDeg: Double, sampleSize: Int, isPreview: Boolean
+    dir: File, spin: List<List<String>>, spinYaw: List<Double>, fovDeg: Double, sampleSize: Int, isPreview: Boolean, job: Job
 ): FlatSphere? {
     val fillFile = File(dir, "fill.txt")
     if (!fillFile.exists()) return null
@@ -212,7 +242,7 @@ private fun stitchFlatFill(
     val entries = ring.map { spin[it] } + fill
     val orientations = entries.map { SphereOrientation(it[1].toFloat(), it[2].toFloat(), it[3].toFloat()) }
     fun loadFrame(k: Int): Mat {
-        val bmp = BitmapFactory.decodeFile(File(dir, entries[k][0]).path, BitmapFactory.Options().apply { inSampleSize = sampleSize })
+        val bmp = decodeSharp(File(dir, entries[k][0]).path, sampleSize, sharpen = !isPreview)
             ?: error("Can't decode ${entries[k][0]}")
         val rgba = Mat(); Utils.bitmapToMat(bmp, rgba); bmp.recycle()
         val rgb = Mat(); Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_BGRA2BGR); rgba.release()
@@ -220,7 +250,7 @@ private fun stitchFlatFill(
     }
     Log.d("Sphere3d", "Flat fill: ${ring.size} horizon + ${fill.size} ceiling/floor frames")
     val stitched = stitchEquirect(
-        entries.size, ::loadFrame, orientations, entries.map { ExifInterface.ORIENTATION_NORMAL }, fovDeg, isPreview, parallaxCorrection = false
+        entries.size, ::loadFrame, orientations, entries.map { ExifInterface.ORIENTATION_NORMAL }, fovDeg, isPreview, parallaxCorrection = false, job
     ) ?: return null
     val w = stitched.rgba.cols(); val h = stitched.rgba.rows()
     val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
@@ -235,4 +265,25 @@ private fun stitchFlatFill(
 private fun lerpColor(a: Int, b: Int, t: Double): Int {
     fun ch(shift: Int) = (((a shr shift) and 0xFF) * (1 - t) + ((b shr shift) and 0xFF) * t).toInt()
     return (0xFF shl 24) or (ch(16) shl 16) or (ch(8) shl 8) or ch(0)
+}
+
+/**
+ * Decodes the frame at [path] at 1/[sampleSize] size, with the blur from turning the phone undone first when
+ * [sharpen] is set and its gyroscope trace shows it smeared, or returns `null` when it can't be decoded.
+ *
+ * Claude: only the final render sharpens; it costs ~0.1 s per frame and a turn has hundreds of frames
+ */
+private fun decodeSharp(path: String, sampleSize: Int, sharpen: Boolean): android.graphics.Bitmap? {
+    val bmp = BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sampleSize; inMutable = true }) ?: return null
+    val trace = gyroTraceFor(path)
+    if (!sharpen || !trace.exists()) return bmp
+    val rgba = Mat(); Utils.bitmapToMat(bmp, rgba)
+    val rgb = Mat(); Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB); rgba.release()
+    val sharp = deblurByGyro(rgb, trace)
+    rgb.release()
+    if (sharp == null) return bmp
+    Imgproc.cvtColor(sharp, sharp, Imgproc.COLOR_RGB2RGBA)
+    Utils.matToBitmap(sharp, bmp)
+    sharp.release()
+    return bmp
 }

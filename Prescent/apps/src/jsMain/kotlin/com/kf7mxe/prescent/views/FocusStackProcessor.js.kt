@@ -8,6 +8,7 @@ actual suspend fun processFocusStack(
     exposureBalance: Boolean,
     showDepthMap: Boolean,
     refocusDepth: Float,
+    blurStrength: Float,
     hdrHybridFramesPerFocus: Int,
     pyramidLevels: Int
 ): String? {

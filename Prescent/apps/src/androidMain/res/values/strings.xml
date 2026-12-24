@@ -1,3 +1,9 @@
 <resources>
     <string name="app_name">Prescent</string>
+    <string name="tile_night">Night camera</string>
+    <string name="shortcut_night">Night</string>
+    <string name="shortcut_hdr">HDR</string>
+    <string name="shortcut_scan">Scan a document</string>
+    <string name="shortcut_scan_short">Scan</string>
+    <string name="shortcut_timelapse">Timelapse</string>
 </resources>
